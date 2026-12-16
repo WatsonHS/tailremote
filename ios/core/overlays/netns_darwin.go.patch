@@ -66,13 +66,15 @@ func controlLogf(logf logger.Logf, netMon *netmon.Monitor, network, address stri
 }
 
 func getInterfaceIndex(logf logger.Logf, netMon *netmon.Monitor, address string) (int, error) {
-	defaultIdx := func() (int, error) {
-		// Always prefer the explicit physical interface reported by Swift NWPathMonitor
-		// (en0 when Wi-Fi is connected, pdp_ip0 when on Cellular).
-		if osIf, osIferr := netmon.OSDefaultRoute(); osIferr == nil && osIf.InterfaceIndex > 0 && !strings.HasPrefix(osIf.InterfaceName, "utun") {
-			return osIf.InterfaceIndex, nil
-		}
+	// Always prefer the explicit physical interface reported by Swift NWPathMonitor
+	// (en0 when Wi-Fi is connected, pdp_ip0 when on Cellular), even if Tailscale's
+	// control plane sets BindToInterfaceByRoute (AF_ROUTE would otherwise return a
+	// proxy utun or stale Wi-Fi route during Wi-Fi <-> Cellular transitions).
+	if osIf, osIferr := netmon.OSDefaultRoute(); osIferr == nil && osIf.InterfaceIndex > 0 && !strings.HasPrefix(osIf.InterfaceName, "utun") {
+		return osIf.InterfaceIndex, nil
+	}
 
+	defaultIdx := func() (int, error) {
 		if netMon == nil {
 			idx, err := netmon.DefaultRouteInterfaceIndex()
 			if err != nil {
@@ -266,16 +268,36 @@ func bindConnToInterface(c syscall.RawConn, network, address string, ifIndex int
 	var sockErr error
 	err := c.Control(func(fd uintptr) {
 		sockErr = unix.SetsockoptInt(int(fd), proto, opt, ifIndex)
+		// Dual-stack "udp" sockets on Darwin are AF_INET6 under the hood, where
+		// IP_BOUND_IF returns EINVAL; transparently fall back to IPV6_BOUND_IF.
+		if sockErr != nil && !v6 && network == "udp" {
+			if err6 := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF, ifIndex); err6 == nil {
+				v6 = true
+				sockErr = nil
+			}
+		}
 	})
+	ifName := ""
+	if ifc, ifErr := net.InterfaceByIndex(ifIndex); ifErr == nil && ifc != nil {
+		ifName = ifc.Name
+	}
 	if sockErr != nil {
 		// Never fail magicsock socket startup if binding a particular family (e.g. IPv6 on IPv4-only Wi-Fi)
 		// is rejected; fall back cleanly to an unbound socket.
-		log.Printf("netns_udp_direct: bind(%q, %q) v6=%v ifIndex=%d failed (%v), continuing unbound", network, address, v6, ifIndex, sockErr)
+		msg := fmt.Sprintf("netns_udp_direct: bind(%q, %q) v6=%v if=%s(%d) failed (%v), continuing unbound", network, address, v6, ifName, ifIndex, sockErr)
+		log.Print(msg)
+		if logf != nil {
+			logf("%s", msg)
+		}
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("RawConn.Control on %T: %w", c, err)
 	}
-	log.Printf("netns_udp_direct: bound %s (%s) v6=%v to physical ifIndex=%d", network, address, v6, ifIndex)
+	msg := fmt.Sprintf("netns_udp_direct: bound %s (%s) v6=%v to physical %s(ifIndex=%d)", network, address, v6, ifName, ifIndex)
+	log.Print(msg)
+	if logf != nil {
+		logf("%s", msg)
+	}
 	return nil
 }

@@ -6,13 +6,18 @@ options:
   xcodeVersion: "16.0"
   generateEmptyDirectories: true
 
+packages:
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    exactVersion: 158.0.0
+
 settings:
   base:
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
     ENABLE_BITCODE: "NO"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
 
 targets:
   TailRemoteIOS:
@@ -47,15 +52,20 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSLocalNetworkUsageDescription: "TailRemote uses the local network for direct peer-to-peer WireGuard connections to your Tailscale devices."
+        NSMicrophoneUsageDescription: "TailRemote uses WebRTC audio services for remote desktop audio playback."
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: false
           NSAllowsLocalNetworking: true
     dependencies:
       - framework: ../Frameworks/TailBridge.xcframework
         embed: false
+      - package: WebRTC
       - sdk: AVFoundation.framework
       - sdk: AudioToolbox.framework
       - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
       - sdk: VideoToolbox.framework
       - sdk: QuartzCore.framework
       - sdk: Network.framework

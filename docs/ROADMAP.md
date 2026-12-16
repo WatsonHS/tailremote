@@ -2,6 +2,7 @@
 
 > **仓库位置**：`/Users/huangsheng/Development/TailRemote`
 > **远端约定**：`origin` → `https://github.com/WatsonHS/tailremote.git`（个人 Fork），`upstream` → `https://github.com/LewisOrton/tailremote.git`（上游主线）
+> **Rust 内核设计文档**：[`docs/DESIGN_TAILCORE_RS.md`](DESIGN_TAILCORE_RS.md)（壳留原生、核换 Rust 的 `tailcore-rs` 架构、C ABI 与一核双模设计）
 
 ---
 

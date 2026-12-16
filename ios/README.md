@@ -5,7 +5,7 @@
 - **应用内独立 Tailscale（`tsnet`）**：不申请 iOS `NEPacketTunnelProvider` 系统 VPN 权限，**不会顶掉 Shadowrocket / Surge / Clash / Loon / Sing-box 等常开代理**。
 - **零手动输地址**：直接读取 Tailnet 节点列表并并发探测在线主机的 `:7443/api/status`，打开 App 点一下即可连接。
 - **Host 端零改动**：App 在 Tailnet 内拥有独立 `100.x.y.z` IP，TCP `7443` 信令与 WebRTC UDP 媒体包全程通过 `tsnet` 收发，原生通过 Host 端的 `Tailscale Serve` 与 `tailscale_only` 安全校验。
-- **端到端低延迟硬解**：Go 核心层将 `pion/webrtc/v4` 直接绑定到 `tsnet` UDP，输出 4 字节长度前缀 NAL 给 iOS `VideoToolbox`（`AVSampleBufferDisplayLayer`）硬解 HEVC/H.264，音频使用 iOS 原生 `AudioToolbox` 解码 Opus。
+- **端到端低延迟硬解（Google 官方 `libwebrtc` + VideoToolbox）**：Go 核心层退居纯粹的「应用内 `tsnet` 隧道 + 本机 `127.0.0.1 ↔ tsnet` 透明 UDP 转发桥 + SDP 候选改写」，由 Google 官方 `WebRTC.xcframework`（搭配自定义 `VideoToolboxHEVCDecoder` 与 `RTCMTLVideoView` Metal 硬件渲染）接管全链路 ICE/DTLS/SRTP/TWCC/NACK/RTX/FEC、HEVC/H.264 硬解、Opus 音频播放及双 DataChannel（可靠 `input` + 不可靠 `mouse`）。
 - **iPhone Duo 原生深度适配（iOS 27.1+）**：
   - 使用 Xcode 27.3 / iOS 27.3 SDK 编译，支持 7.6" 内屏全屏铺满、四方向旋转与多任务分屏（`UIRequiresFullScreen = false`）。
   - 接入官方 `GeometryProxy.reservedRegions(kind: .division / .occlusion)` 与 `UIHingeInteraction`，避让屏下摄像头和非对称 Safe Area，折叠/展开切换时保持 WebRTC 会话不断连。
@@ -16,7 +16,7 @@
 
 ```text
 ios/
-├── core/                         # Go 核心层（tsnet + WebRTC 桥接 + 二进制键鼠编码）
+├── core/                         # Go 核心层（tsnet 节点/发现 + 本机透明 UDP 转发 + SDP 改写）
 │   ├── internal/bridge/          # 纯 Go 逻辑与单元测试
 │   └── capi/                     # 导出给 Swift 的 C ABI
 ├── scripts/
@@ -24,8 +24,8 @@ ios/
 ├── Frameworks/
 │   └── TailBridge.xcframework/   # 生成的静态库框架（gitignored）
 └── app/
-    ├── project.yml               # XcodeGen 工程配置
-    ├── TailRemoteIOS/            # SwiftUI + VideoToolbox + AudioToolbox + 多点触控
+    ├── project.yml               # XcodeGen 工程配置（自动引入 stasel/WebRTC 158.0.0）
+    ├── TailRemoteIOS/            # SwiftUI + Google libwebrtc + VideoToolbox HEVC + Metal + 多点触控
     └── TailRemoteIOSTests/       # iOS 单元测试
 ```
 

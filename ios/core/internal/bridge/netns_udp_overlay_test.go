@@ -136,3 +136,131 @@ func TestNetNSOverlayBindsOnlyUDPAndLeavesTCPUnbound(t *testing.T) {
 	}
 	t.Logf("verified overlay: phys=%s(%d), UDP IP_BOUND_IF=%d, TCP IP_BOUND_IF=%d", phys.Name, phys.Index, udpBound, tcpBound)
 }
+
+func TestNetNSOverlayPrefersExplicitOSInterfaceEvenWithBindByRoute(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatalf("net.Interfaces: %v", err)
+	}
+	var candidates []net.Interface
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if strings.HasPrefix(ifc.Name, "utun") || strings.HasPrefix(ifc.Name, "awdl") || strings.HasPrefix(ifc.Name, "llw") {
+			continue
+		}
+		addrs, _ := ifc.Addrs()
+		if len(addrs) > 0 {
+			candidates = append(candidates, ifc)
+		}
+	}
+	if len(candidates) == 0 {
+		t.Skip("no active physical interface with addresses available")
+	}
+
+	bus := eventbus.New()
+	defer bus.Close()
+	nm, err := netmon.New(bus, t.Logf)
+	if err != nil {
+		t.Fatalf("netmon.New: %v", err)
+	}
+	defer nm.Close()
+
+	// Enable BindToInterfaceByRoute (simulating Tailscale control-plane capability)
+	// and verify our explicit Swift OSDefaultRoute interface STILL wins for UDP sockets.
+	netns.SetBindToInterfaceByRoute(t.Logf, true)
+	defer netns.SetBindToInterfaceByRoute(t.Logf, false)
+	SetUDPDirectBypass(true)
+	defer SetUDPDirectBypass(true)
+
+	first := candidates[0]
+	SetDefaultInterface(first.Name)
+	// Verify utun names are silently ignored and never override the physical interface.
+	SetDefaultInterface("utun5")
+
+	route, err := netmon.OSDefaultRoute()
+	if err != nil {
+		t.Fatalf("OSDefaultRoute() after SetDefaultInterface(%s): %v", first.Name, err)
+	}
+	if route.InterfaceName != first.Name || route.InterfaceIndex != first.Index {
+		t.Fatalf("expected OSDefaultRoute=%s(%d), got %s(%d)", first.Name, first.Index, route.InterfaceName, route.InterfaceIndex)
+	}
+
+	// Verify udp4 binds IP_BOUND_IF even with BindToInterfaceByRoute=true.
+	pc4, err := netns.Listener(t.Logf, nm).ListenPacket(context.Background(), "udp4", ":0")
+	if err != nil {
+		t.Fatalf("ListenPacket udp4: %v", err)
+	}
+	defer pc4.Close()
+	raw4, err := pc4.(*net.UDPConn).SyscallConn()
+	if err != nil {
+		t.Fatalf("udp4 SyscallConn: %v", err)
+	}
+	var got4 int
+	var sockErr error
+	if err := raw4.Control(func(fd uintptr) {
+		got4, sockErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF)
+	}); err != nil || sockErr != nil {
+		t.Fatalf("getsockopt udp4 IP_BOUND_IF: err=%v sockErr=%v", err, sockErr)
+	}
+	if got4 != first.Index {
+		t.Fatalf("expected udp4 IP_BOUND_IF=%d (%s), got %d", first.Index, first.Name, got4)
+	}
+
+	// Verify dual-stack "udp" binds IPV6_BOUND_IF or IP_BOUND_IF cleanly without error.
+	pcDual, err := netns.Listener(t.Logf, nm).ListenPacket(context.Background(), "udp", ":0")
+	if err != nil {
+		t.Fatalf("ListenPacket dual-stack udp: %v", err)
+	}
+	defer pcDual.Close()
+	rawDual, err := pcDual.(*net.UDPConn).SyscallConn()
+	if err != nil {
+		t.Fatalf("udp SyscallConn: %v", err)
+	}
+	var gotDual4, gotDual6 int
+	if err := rawDual.Control(func(fd uintptr) {
+		gotDual4, _ = unix.GetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF)
+		gotDual6, _ = unix.GetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF)
+	}); err != nil {
+		t.Fatalf("rawDual.Control: %v", err)
+	}
+	if gotDual4 != first.Index && gotDual6 != first.Index {
+		t.Fatalf("expected dual-stack udp bound to %d (%s), got v4=%d v6=%d", first.Index, first.Name, gotDual4, gotDual6)
+	}
+
+	// If a second active interface exists, verify switching SetDefaultInterface immediately changes binding.
+	if len(candidates) >= 2 {
+		second := candidates[1]
+		SetDefaultInterface(second.Name)
+		pcSwitch, err := netns.Listener(t.Logf, nm).ListenPacket(context.Background(), "udp4", ":0")
+		if err != nil {
+			t.Fatalf("ListenPacket udp4 after switch: %v", err)
+		}
+		defer pcSwitch.Close()
+		rawSwitch, err := pcSwitch.(*net.UDPConn).SyscallConn()
+		if err != nil {
+			t.Fatalf("udp switch SyscallConn: %v", err)
+		}
+		var gotSwitch int
+		if err := rawSwitch.Control(func(fd uintptr) {
+			gotSwitch, sockErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF)
+		}); err != nil || sockErr != nil {
+			t.Fatalf("getsockopt switched IP_BOUND_IF: err=%v sockErr=%v", err, sockErr)
+		}
+		if gotSwitch != second.Index {
+			t.Fatalf("expected switched UDP IP_BOUND_IF=%d (%s), got %d", second.Index, second.Name, gotSwitch)
+		}
+		t.Logf("verified dynamic interface switch: %s(%d) -> %s(%d)", first.Name, first.Index, second.Name, second.Index)
+	}
+}
+
+func TestPickDualStackUDPPort(t *testing.T) {
+	port := pickDualStackUDPPort()
+	if port < 41741 || port >= 41741+18000 {
+		t.Fatalf("expected shared dual-stack port in [41741, 59741), got %d", port)
+	}
+	if port == 41641 {
+		t.Fatalf("must not collide with official Tailscale port 41641")
+	}
+}

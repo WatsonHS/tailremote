@@ -613,10 +613,12 @@ def patch_sockopts_buffer_stepdown(ts_dir: str) -> None:
     print(f"Patched tailscale.com sockopts.go buffer step-down cleanly at {ts_dir}")
 
 
-def patch_pion_webrtc_rtx(pion_dir: str) -> None:
-    """Enlarge Pion v4's TrackRemote repairStreamChannel from 50 -> 512 packets and
-    return dropped buffers to rtxPool so 4K RTX bursts never silently overflow."""
-    path = os.path.join(pion_dir, "rtpreceiver.go")
+def patch_magicsock_ipv6_local_port(ts_dir: str) -> None:
+    """Fix upstream magicsock.determineEndpoints bug when ListenPort == 0:
+    It stamped pconn4's local port onto BOTH IPv4 and IPv6 local interface addresses,
+    even though pconn6 was listening on a different ephemeral port, breaking 5G IPv6 P2P.
+    """
+    path = os.path.join(ts_dir, "wgengine", "magicsock", "magicsock.go")
     os.chmod(os.path.dirname(path), 0o755)
     os.chmod(path, 0o644)
     with open(path, "r", encoding="utf-8") as f:
@@ -624,52 +626,35 @@ def patch_pion_webrtc_rtx(pion_dir: str) -> None:
 
     src = replace_exact(
         src,
-        "\ttrack.repairStreamChannel = make(chan rtxPacketWithAttributes, 50)",
-        "\ttrack.repairStreamChannel = make(chan rtxPacketWithAttributes, 512)",
-        "pion-rtx-channel-cap",
-    )
-    src = replace_exact(
-        src,
-        """\t\t\tcase repairStreamChannel <- rtxPacketWithAttributes{pkt: b[:i-2], attributes: attributes, pool: &r.rtxPool}:
-\t\t\tdefault:
-\t\t\t\t// skip the RTX packet if the repair stream channel is full, could be blocked in the application's read loop
-\t\t\t}""",
-        """\t\t\tcase repairStreamChannel <- rtxPacketWithAttributes{pkt: b[:i-2], attributes: attributes, pool: &r.rtxPool}:
-\t\t\tdefault:
-\t\t\t\t// skip the RTX packet if the repair stream channel is full and return buffer to pool
-\t\t\t\tr.rtxPool.Put(b) // nolint:staticcheck
-\t\t\t}""",
-        "pion-rtx-channel-pool-return",
+        """\t\tfor _, ip := range ips {
+\t\t\taddAddr(netip.AddrPortFrom(ip, uint16(localAddr.Port)), tailcfg.EndpointLocal)
+\t\t}""",
+        """\t\tvar port6 uint16
+\t\tif la6 := c.pconn6.LocalAddr(); la6 != nil && la6.Port > 0 {
+\t\t\tport6 = uint16(la6.Port)
+\t\t}
+\t\tfor _, ip := range ips {
+\t\t\tport := uint16(localAddr.Port)
+\t\t\tif ip.Is6() && port6 > 0 {
+\t\t\t\tport = port6
+\t\t\t}
+\t\t\taddAddr(netip.AddrPortFrom(ip, port), tailcfg.EndpointLocal)
+\t\t}""",
+        "magicsock-ipv6-local-port",
     )
 
     with open(path, "w", encoding="utf-8") as f:
         f.write(src)
-    print(f"Patched pion/webrtc/v4 rtpreceiver.go RTX channel (50->512) cleanly at {pion_dir}")
-
-    mux_path = os.path.join(pion_dir, "internal", "mux", "mux.go")
-    os.chmod(os.path.dirname(mux_path), 0o755)
-    os.chmod(mux_path, 0o644)
-    with open(mux_path, "r", encoding="utf-8") as f:
-        mux_src = f.read()
-    mux_src = replace_exact(
-        mux_src,
-        "\tmaxBufferSize = 1000 * 1000 // 1MB",
-        "\tmaxBufferSize = 4 * 1000 * 1000 // 4MB (enlarged for 4K HEVC bursts)",
-        "pion-mux-buffer-4mb",
-    )
-    with open(mux_path, "w", encoding="utf-8") as f:
-        f.write(mux_src)
-    print(f"Patched pion/webrtc/v4 internal/mux/mux.go buffer (1MB->4MB) cleanly at {pion_dir}")
+    print(f"Patched tailscale.com magicsock.go IPv6 local port alignment cleanly at {ts_dir}")
 
 
 def main() -> None:
-    if len(sys.argv) not in (3, 4):
-        print(f"Usage: {sys.argv[0]} <core_dir> <ts_patch_dir> [pion_patch_dir]", file=sys.stderr)
+    if len(sys.argv) != 3:
+        print(f"Usage: {sys.argv[0]} <core_dir> <ts_patch_dir>", file=sys.stderr)
         sys.exit(2)
 
     core_dir = sys.argv[1]
     ts_dir = sys.argv[2]
-    pion_dir = sys.argv[3] if len(sys.argv) == 4 else None
 
     netns_dst = os.path.join(ts_dir, "net", "netns", "netns_darwin.go")
     os.chmod(os.path.dirname(netns_dst), 0o755)
@@ -680,8 +665,7 @@ def main() -> None:
 
     patch_derphttp_client(ts_dir)
     patch_sockopts_buffer_stepdown(ts_dir)
-    if pion_dir:
-        patch_pion_webrtc_rtx(pion_dir)
+    patch_magicsock_ipv6_local_port(ts_dir)
 
 
 if __name__ == "__main__":

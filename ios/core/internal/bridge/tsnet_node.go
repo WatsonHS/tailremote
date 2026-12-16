@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -107,15 +108,25 @@ type NodeCallbacks struct {
 }
 
 type Node struct {
-	mu           sync.Mutex
-	srv          *tsnet.Server
-	lc           *local.Client
-	cfg          NodeConfig
-	status       NodeStatus
-	callbacks    NodeCallbacks
-	watchCancel  context.CancelFunc
-	httpClient   *http.Client
-	directClient *http.Client
+	mu                 sync.Mutex
+	srv                *tsnet.Server
+	lc                 *local.Client
+	cfg                NodeConfig
+	status             NodeStatus
+	callbacks          NodeCallbacks
+	onInterfaceChanged func(ifName string)
+	watchCancel        context.CancelFunc
+	httpClient         *http.Client
+	directClient       *http.Client
+	rebindGen          atomic.Uint64
+}
+
+// SetOnPhysicalInterfaceChanged registers a listener invoked whenever the active physical
+// network interface switches (e.g. Wi-Fi en0 <-> Cellular pdp_ip0).
+func (n *Node) SetOnPhysicalInterfaceChanged(fn func(ifName string)) {
+	n.mu.Lock()
+	n.onInterfaceChanged = fn
+	n.mu.Unlock()
 }
 
 func NewNode(cb NodeCallbacks) *Node {
@@ -160,6 +171,27 @@ func sanitizeHostname(raw string) string {
 	return res
 }
 
+// pickDualStackUDPPort finds an available non-zero UDP port in 41741..59999 (avoiding
+// official Tailscale's 41641) that can be bound by BOTH udp4 and udp6 so magicsock keeps
+// IPv4 and IPv6 WireGuard/Disco sockets aligned on the exact same port across rebinds.
+func pickDualStackUDPPort() uint16 {
+	for range 24 {
+		port := uint16(41741 + rand.IntN(18000))
+		addr := fmt.Sprintf(":%d", port)
+		c4, err4 := net.ListenPacket("udp4", addr)
+		if err4 != nil {
+			continue
+		}
+		c6, err6 := net.ListenPacket("udp6", addr)
+		_ = c4.Close()
+		if err6 == nil {
+			_ = c6.Close()
+			return port
+		}
+	}
+	return 0
+}
+
 // Start brings up the in-process tsnet.Server without requesting any OS VPN permission.
 func (n *Node) Start(cfg NodeConfig) error {
 	if strings.TrimSpace(cfg.StateDir) == "" {
@@ -185,9 +217,13 @@ func (n *Node) Start(cfg NodeConfig) error {
 	n.mu.Unlock()
 	n.emitStatus()
 
+	listenPort := pickDualStackUDPPort()
+	n.logf("[netns] selected shared dual-stack magicsock UDP port=%d", listenPort)
+
 	srv := &tsnet.Server{
 		Dir:        cfg.StateDir,
 		Hostname:   cfg.Hostname,
+		Port:       listenPort,
 		AuthKey:    strings.TrimSpace(cfg.AuthKey),
 		ControlURL: strings.TrimSpace(cfg.ControlURL),
 		Ephemeral:  cfg.Ephemeral,
@@ -201,7 +237,14 @@ func (n *Node) Start(cfg NodeConfig) error {
 				strings.Contains(low, "derphttp: candidate") ||
 				strings.Contains(low, "no-derp-connection") ||
 				strings.Contains(low, "derp.recv(") ||
-				strings.Contains(low, "derp.send(") {
+				strings.Contains(low, "derp.send(") ||
+				strings.Contains(low, "netns_udp_direct:") ||
+				strings.Contains(low, "rebind;") ||
+				strings.Contains(low, "magicsock: rebind") ||
+				strings.Contains(low, "magicsock: endpoints changed") ||
+				strings.Contains(low, "magicsock: closing connection to derp") ||
+				strings.Contains(low, "magicsock: disco:") ||
+				strings.Contains(low, "defaultroute_darwin:") {
 				n.logf("[tsnet] %s", msg)
 			}
 		},
@@ -919,7 +962,42 @@ func SetUDPDirectBypass(enabled bool) {
 	netns.SetDisableBindConnToInterface(func(string, ...any) {}, !enabled)
 }
 
-func (n *Node) triggerRebindAndReSTUN(reason string) {
+func interfaceHasGlobalOrPrivateIP(ifName string) bool {
+	if ifName == "" {
+		return false
+	}
+	ifc, err := net.InterfaceByName(ifName)
+	if err != nil || ifc == nil || ifc.Flags&net.FlagUp == 0 {
+		return false
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok && ipn.IP != nil {
+			if !ipn.IP.IsLoopback() && !ipn.IP.IsLinkLocalUnicast() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ActivePhysicalInterface returns the latest physical interface name reported by Swift
+// (e.g. "en0" for Wi-Fi, "pdp_ip0" for Cellular).
+func (n *Node) ActivePhysicalInterface() string {
+	defaultIfMu.Lock()
+	defer defaultIfMu.Unlock()
+	return lastDefaultIf
+}
+
+// IsOnCellular reports whether the current physical UDP interface is an iOS cellular PDP link.
+func (n *Node) IsOnCellular() bool {
+	return strings.HasPrefix(n.ActivePhysicalInterface(), "pdp_ip")
+}
+
+func (n *Node) triggerRebindAndReSTUN(reason, targetIf, prevIf string) {
 	srv := n.Server()
 	if srv == nil {
 		return
@@ -928,25 +1006,115 @@ func (n *Node) triggerRebindAndReSTUN(reason string) {
 	if sys == nil {
 		return
 	}
-	if nm := sys.NetMon.Get(); nm != nil {
+	nm := sys.NetMon.Get()
+	ms := sys.MagicSock.Get()
+	if nm != nil {
 		nm.InjectEvent()
 	}
-	if ms := sys.MagicSock.Get(); ms != nil {
-		go func() {
-			ms.Rebind()
-			ms.ReSTUN(reason)
-			// Follow up after cellular/Wi-Fi routes settle so public IPv4 STUN is guaranteed.
-			time.Sleep(1500 * time.Millisecond)
-			ms.ReSTUN(reason + "-settle")
-		}()
+	if ms == nil {
+		return
 	}
+
+	gen := n.rebindGen.Add(1)
+	go func() {
+		// Wait briefly for OSDefaultRoute() and netmon's debounced InterfaceState() to
+		// reflect targetIf before Rebind() so bindSocket binds the NEW interface index
+		// and maybeCloseDERPsOnRebind sees the NEW local IPs instead of stale Wi-Fi IPs.
+		if targetIf != "" {
+			deadline := time.Now().Add(700 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if n.rebindGen.Load() != gen {
+					return
+				}
+				osIf, osErr := netmon.OSDefaultRoute()
+				osReady := osErr == nil && osIf.InterfaceName == targetIf && osIf.InterfaceIndex > 0
+				monReady := nm == nil
+				if nm != nil {
+					if st := nm.InterfaceState(); st != nil && st.DefaultRouteInterface == targetIf && len(st.InterfaceIPs[targetIf]) > 0 {
+						monReady = true
+					}
+				}
+				if osReady && monReady {
+					break
+				}
+				if nm != nil {
+					nm.InjectEvent()
+				}
+				time.Sleep(80 * time.Millisecond)
+			}
+		}
+		if n.rebindGen.Load() != gen {
+			return
+		}
+
+		// Check whether Tailscale's own netmon link-change already transitioned InterfaceState
+		// to targetIf while we waited; if so, it already ran ms.Rebind() and closed stale DERPs.
+		monAlreadySwitched := false
+		if targetIf != "" && nm != nil {
+			if st := nm.InterfaceState(); st != nil && st.DefaultRouteInterface == targetIf && len(st.InterfaceIPs[targetIf]) > 0 {
+				monAlreadySwitched = true
+			}
+		}
+
+		// Ensure our UDP bypass preference hasn't been clobbered by netmap capability updates.
+		netns.SetDisableBindConnToInterface(n.logf, !udpDirectBypassEnabled.Load())
+
+		osIf, osErr := netmon.OSDefaultRoute()
+		boundTargetOnFirstPass := targetIf == "" || (osErr == nil && osIf.InterfaceName == targetIf && osIf.InterfaceIndex > 0)
+		if osErr == nil {
+			n.logf("[netns] rebind(%s) OSDefaultRoute=%s(%d) monSwitched=%v bypass=%v", reason, osIf.InterfaceName, osIf.InterfaceIndex, monAlreadySwitched, udpDirectBypassEnabled.Load())
+		} else {
+			n.logf("[netns] rebind(%s) OSDefaultRoute err=%v (target=%s) bypass=%v", reason, osErr, targetIf, udpDirectBypassEnabled.Load())
+		}
+
+		ms.Rebind()
+		// Only force-break DERP conns if Tailscale's own netmon hadn't already handled the
+		// route transition (otherwise we'd cancel the brand-new DERP dial mid-handshake!).
+		if !monAlreadySwitched && prevIf != "" && prevIf != targetIf && !interfaceHasGlobalOrPrivateIP(prevIf) {
+			n.logf("[netns] previous interface %s is down; breaking stale DERP conns", prevIf)
+			_ = ms.DebugBreakDERPConns()
+		}
+		ms.ReSTUN(reason)
+
+		// Settle pass: only call ms.Rebind() a second time if the first pass could NOT yet
+		// bind targetIf (e.g. cellular PDP IPv4/IPv6 routes hadn't finished assigning).
+		// When targetIf was already bound cleanly, ONLY run ReSTUN so we never tear down
+		// active DERP connections or churn NAT mappings during Disco hole-punching.
+		time.Sleep(1800 * time.Millisecond)
+		if n.rebindGen.Load() != gen {
+			return
+		}
+		netns.SetDisableBindConnToInterface(n.logf, !udpDirectBypassEnabled.Load())
+		if !boundTargetOnFirstPass {
+			if nm != nil {
+				nm.InjectEvent()
+				time.Sleep(150 * time.Millisecond)
+			}
+			if n.rebindGen.Load() != gen {
+				return
+			}
+			n.logf("[netns] settle rebind(%s) because %s was not ready on first pass", reason, targetIf)
+			ms.Rebind()
+		}
+		ms.ReSTUN(reason + "-settle")
+
+		// Confirm pass: guarantee fresh public STUN endpoints propagate after carrier NAT settles.
+		time.Sleep(3000 * time.Millisecond)
+		if n.rebindGen.Load() != gen {
+			return
+		}
+		ms.ReSTUN(reason + "-confirm")
+	}()
 }
 
 // RebindAndReSTUN forces magicsock to rebind UDP sockets on the current physical
 // interface and run a fresh STUN discovery immediately.
 func (n *Node) RebindAndReSTUN() {
-	n.logf("[netns] manual rebind + restun requested")
-	n.triggerRebindAndReSTUN("manual-rebind")
+	defaultIfMu.Lock()
+	curIf := lastDefaultIf
+	defaultIfMu.Unlock()
+	n.logf("[netns] manual rebind + restun requested (curIf=%s)", curIf)
+	n.triggerRebindAndReSTUN("manual-rebind", curIf, "")
 }
 
 // SetUDPDirectBypass updates the runtime UDP direct-bypass policy and immediately
@@ -958,7 +1126,10 @@ func (n *Node) SetUDPDirectBypass(enabled bool) {
 	if prev == enabled {
 		return
 	}
-	n.triggerRebindAndReSTUN("udp-bypass-toggle")
+	defaultIfMu.Lock()
+	curIf := lastDefaultIf
+	defaultIfMu.Unlock()
+	n.triggerRebindAndReSTUN("udp-bypass-toggle", curIf, "")
 }
 
 // SetDefaultInterface notifies Tailscale's darwin/iOS netmon of the active physical network
@@ -971,6 +1142,9 @@ func SetDefaultInterface(ifName string) {
 	if ifName == "" || strings.HasPrefix(ifName, "utun") {
 		return
 	}
+	defaultIfMu.Lock()
+	lastDefaultIf = ifName
+	defaultIfMu.Unlock()
 	netmon.UpdateLastKnownDefaultRouteInterface(ifName)
 }
 
@@ -984,7 +1158,8 @@ func (n *Node) NotifyPhysicalInterfaceChange(ifName string) {
 	}
 
 	defaultIfMu.Lock()
-	changed := lastDefaultIf != ifName
+	prevIf := lastDefaultIf
+	changed := prevIf != ifName
 	lastDefaultIf = ifName
 	defaultIfMu.Unlock()
 
@@ -993,8 +1168,15 @@ func (n *Node) NotifyPhysicalInterfaceChange(ifName string) {
 		return
 	}
 
-	n.logf("[netns] physical interface switched -> %s; rebinding + ReSTUN", ifName)
-	n.triggerRebindAndReSTUN("interface-change")
+	n.logf("[netns] physical interface switched %s -> %s; rebinding + ReSTUN", prevIf, ifName)
+	n.triggerRebindAndReSTUN("interface-change", ifName, prevIf)
+
+	n.mu.Lock()
+	cb := n.onInterfaceChanged
+	n.mu.Unlock()
+	if cb != nil {
+		go cb(ifName)
+	}
 }
 
 type PeerPathInfo struct {

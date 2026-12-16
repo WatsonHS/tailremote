@@ -17,18 +17,6 @@ static inline void tb_call_string(tb_string_cb cb, void *ctx, const char *s) {
         cb(ctx, s);
     }
 }
-
-static inline void tb_call_video(tb_video_frame_cb cb, void *ctx, int codec, const uint8_t *data, int len, int64_t pts_us, int is_keyframe) {
-    if (cb != NULL) {
-        cb(ctx, codec, data, len, pts_us, is_keyframe);
-    }
-}
-
-static inline void tb_call_audio(tb_audio_frame_cb cb, void *ctx, const uint8_t *data, int len, int64_t pts_us) {
-    if (cb != NULL) {
-        cb(ctx, data, len, pts_us);
-    }
-}
 */
 import "C"
 
@@ -42,40 +30,11 @@ import (
 	"tailremote-ios/core/internal/bridge"
 )
 
-type cScratchBuf struct {
-	ptr unsafe.Pointer
-	cap int
-}
-
-func (b *cScratchBuf) copyFrom(data []byte) (*C.uint8_t, C.int) {
-	n := len(data)
-	if n == 0 {
-		return nil, 0
-	}
-	if n > b.cap {
-		newCap := n
-		if newCap < 65536 {
-			newCap = 65536
-		}
-		if b.ptr != nil {
-			C.free(b.ptr)
-		}
-		b.ptr = C.malloc(C.size_t(newCap))
-		b.cap = newCap
-	}
-	C.memcpy(b.ptr, unsafe.Pointer(&data[0]), C.size_t(n))
-	return (*C.uint8_t)(b.ptr), C.int(n)
-}
-
 var (
-	globalMu      sync.Mutex
-	globalCbs     C.tb_callbacks_t
-	globalNode    *bridge.Node
-	globalSession *bridge.Session
-	videoCbMu     sync.Mutex
-	audioCbMu     sync.Mutex
-	videoScratch  cScratchBuf
-	audioScratch  cScratchBuf
+	globalMu    sync.Mutex
+	globalCbs   C.tb_callbacks_t
+	globalNode  *bridge.Node
+	globalRelay *bridge.RelaySession
 )
 
 func emitJSON(cb C.tb_json_cb, ctx unsafe.Pointer, v any) {
@@ -102,7 +61,11 @@ func emitString(cb C.tb_string_cb, ctx unsafe.Pointer, s string) {
 
 func jsonEnvelope(v any, err error) *C.char {
 	if err != nil {
-		b, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+		payload := map[string]any{"ok": false, "error": err.Error()}
+		if v != nil {
+			payload["data"] = v
+		}
+		b, _ := json.Marshal(payload)
 		return C.CString(string(b))
 	}
 	b, _ := json.Marshal(map[string]any{"ok": true, "data": v})
@@ -115,10 +78,10 @@ func tb_init(cbs C.tb_callbacks_t) {
 	defer globalMu.Unlock()
 
 	globalCbs = cbs
+	if globalRelay != nil {
+		globalRelay.Close()
+	}
 	if globalNode != nil {
-		if globalSession != nil {
-			globalSession.Disconnect()
-		}
 		globalNode.Stop()
 	}
 
@@ -146,21 +109,7 @@ func tb_init(cbs C.tb_callbacks_t) {
 		},
 	})
 
-	globalSession = bridge.NewSession(globalNode, bridge.SessionCallbacks{
-		OnState: func(ev bridge.SessionStateEvent) {
-			globalMu.Lock()
-			cb := globalCbs.on_session_state
-			ctx := globalCbs.ctx
-			globalMu.Unlock()
-			emitJSON(cb, ctx, ev)
-		},
-		OnStats: func(stats bridge.SessionStats) {
-			globalMu.Lock()
-			cb := globalCbs.on_session_stats
-			ctx := globalCbs.ctx
-			globalMu.Unlock()
-			emitJSON(cb, ctx, stats)
-		},
+	globalRelay = bridge.NewRelaySession(globalNode, bridge.RelayCallbacks{
 		OnControl: func(rawJSON string) {
 			globalMu.Lock()
 			cb := globalCbs.on_control_event
@@ -172,36 +121,6 @@ func tb_init(cbs C.tb_callbacks_t) {
 				C.free(unsafe.Pointer(cs))
 			}
 		},
-		OnVideoFrame: func(codec int, data []byte, ptsMicros int64, isKeyframe bool) {
-			globalMu.Lock()
-			cb := globalCbs.on_video_frame
-			ctx := globalCbs.ctx
-			globalMu.Unlock()
-			if cb == nil || len(data) == 0 {
-				return
-			}
-			videoCbMu.Lock()
-			ptr, n := videoScratch.copyFrom(data)
-			kf := C.int(0)
-			if isKeyframe {
-				kf = 1
-			}
-			C.tb_call_video(cb, ctx, C.int(codec), ptr, n, C.int64_t(ptsMicros), kf)
-			videoCbMu.Unlock()
-		},
-		OnAudioFrame: func(opusPayload []byte, ptsMicros int64) {
-			globalMu.Lock()
-			cb := globalCbs.on_audio_frame
-			ctx := globalCbs.ctx
-			globalMu.Unlock()
-			if cb == nil || len(opusPayload) == 0 {
-				return
-			}
-			audioCbMu.Lock()
-			ptr, n := audioScratch.copyFrom(opusPayload)
-			C.tb_call_audio(cb, ctx, ptr, n, C.int64_t(ptsMicros))
-			audioCbMu.Unlock()
-		},
 		OnLog: func(line string) {
 			globalMu.Lock()
 			cb := globalCbs.on_log
@@ -209,6 +128,11 @@ func tb_init(cbs C.tb_callbacks_t) {
 			globalMu.Unlock()
 			emitString(cb, ctx, line)
 		},
+	})
+
+	relayRef := globalRelay
+	globalNode.SetOnPhysicalInterfaceChanged(func(ifName string) {
+		relayRef.OnPhysicalInterfaceSwitched(ifName)
 	})
 }
 
@@ -218,10 +142,10 @@ func getNode() *bridge.Node {
 	return globalNode
 }
 
-func getSession() *bridge.Session {
+func getRelay() *bridge.RelaySession {
 	globalMu.Lock()
 	defer globalMu.Unlock()
-	return globalSession
+	return globalRelay
 }
 
 //export tb_set_default_interface
@@ -288,8 +212,8 @@ func tb_node_login_interactive() *C.char {
 
 //export tb_node_logout
 func tb_node_logout() *C.char {
-	if sess := getSession(); sess != nil {
-		sess.Disconnect()
+	if relay := getRelay(); relay != nil {
+		relay.Close()
 	}
 	node := getNode()
 	if node == nil {
@@ -300,8 +224,8 @@ func tb_node_logout() *C.char {
 
 //export tb_node_stop
 func tb_node_stop() {
-	if sess := getSession(); sess != nil {
-		sess.Disconnect()
+	if relay := getRelay(); relay != nil {
+		relay.Close()
 	}
 	if node := getNode(); node != nil {
 		node.Stop()
@@ -389,74 +313,34 @@ func tb_set_clipboard_json(hostURL *C.char, text *C.char) *C.char {
 	return jsonEnvelope(true, err)
 }
 
-//export tb_session_connect
-func tb_session_connect(configJSON *C.char) *C.char {
-	sess := getSession()
-	if sess == nil {
+//export tb_relay_negotiate_offer_json
+func tb_relay_negotiate_offer_json(reqJSON *C.char) *C.char {
+	relay := getRelay()
+	if relay == nil {
 		return jsonEnvelope(nil, context.Canceled)
 	}
-	var cfg bridge.SessionConfig
-	if err := json.Unmarshal([]byte(C.GoString(configJSON)), &cfg); err != nil {
+	var req bridge.NegotiateRequest
+	if err := json.Unmarshal([]byte(C.GoString(reqJSON)), &req); err != nil {
 		return jsonEnvelope(nil, err)
 	}
-	err := sess.Connect(cfg)
-	return jsonEnvelope(true, err)
+	resp, err := relay.NegotiateOffer(req)
+	return jsonEnvelope(resp, err)
 }
 
-//export tb_session_disconnect
-func tb_session_disconnect() {
-	if sess := getSession(); sess != nil {
-		sess.Disconnect()
+//export tb_relay_close_session
+func tb_relay_close_session() {
+	if relay := getRelay(); relay != nil {
+		relay.Close()
 	}
 }
 
-//export tb_session_request_keyframe
-func tb_session_request_keyframe() {
-	if sess := getSession(); sess != nil {
-		sess.RequestKeyframe()
+//export tb_relay_stats_json
+func tb_relay_stats_json() *C.char {
+	relay := getRelay()
+	if relay == nil {
+		return jsonEnvelope(bridge.RelayStats{Active: false}, nil)
 	}
-}
-
-//export tb_session_send_mouse_move
-func tb_session_send_mouse_move(x C.double, y C.double, modifiers C.uint8_t, dragging C.int) {
-	if sess := getSession(); sess != nil {
-		sess.SendMouseMove(float64(x), float64(y), uint8(modifiers), dragging != 0)
-	}
-}
-
-//export tb_session_send_mouse_button
-func tb_session_send_mouse_button(down C.int, button C.uint8_t, x C.double, y C.double, modifiers C.uint8_t) {
-	if sess := getSession(); sess != nil {
-		sess.SendMouseButton(down != 0, uint8(button), float64(x), float64(y), uint8(modifiers))
-	}
-}
-
-//export tb_session_send_wheel
-func tb_session_send_wheel(x C.double, y C.double, dx C.float, dy C.float, isPixel C.int, hasCoords C.int, modifiers C.uint8_t) {
-	if sess := getSession(); sess != nil {
-		sess.SendWheel(float64(x), float64(y), float32(dx), float32(dy), isPixel != 0, hasCoords != 0, uint8(modifiers))
-	}
-}
-
-//export tb_session_send_key
-func tb_session_send_key(down C.int, code *C.char, modifiers C.uint8_t, isRepeat C.int) {
-	if sess := getSession(); sess != nil {
-		sess.SendKey(down != 0, C.GoString(code), uint8(modifiers), isRepeat != 0)
-	}
-}
-
-//export tb_session_send_text
-func tb_session_send_text(text *C.char) {
-	if sess := getSession(); sess != nil {
-		sess.SendText(C.GoString(text))
-	}
-}
-
-//export tb_session_send_magnify
-func tb_session_send_magnify(phase *C.char, x C.double, y C.double, amount C.double) {
-	if sess := getSession(); sess != nil {
-		sess.SendMagnify(C.GoString(phase), float64(x), float64(y), float64(amount))
-	}
+	return jsonEnvelope(relay.Stats(), nil)
 }
 
 func main() {}

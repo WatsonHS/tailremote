@@ -103,8 +103,7 @@ struct RemoteDesktopView: View {
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .active {
                 if client.sessionState.state == "connected" {
-                    client.videoRenderer.recoverFromBackground()
-                    client.requestKeyframe()
+                    client.recoverVideoFromBackground()
                 } else if client.sessionState.state == "disconnected" || client.sessionState.state == "failed" {
                     Task { await startOrReconnect(switchDirection: false) }
                 }
@@ -138,6 +137,32 @@ struct RemoteDesktopView: View {
             showToast("已升级 P2P 直连，自动切换高清画质...")
             Task {
                 try? await Task.sleep(nanoseconds: 600_000_000)
+                await startOrReconnect(switchDirection: false)
+                isAutoUpgradingQuality = false
+            }
+        }
+        .onChange(of: client.pathSustainedRelayDowngradeCount) { _ in
+            let now = Date()
+            guard !isAutoUpgradingQuality,
+                  now.timeIntervalSince(lastAutoUpgradeAt) > 15,
+                  client.sessionState.state == "connected" else { return }
+            isAutoUpgradingQuality = true
+            lastAutoUpgradeAt = now
+            showToast("持续中转中，自动降为流畅分辨率以降低延迟...")
+            Task {
+                await startOrReconnect(switchDirection: false)
+                isAutoUpgradingQuality = false
+            }
+        }
+        .onChange(of: client.mediaStallReconnectCount) { _ in
+            let now = Date()
+            guard !isAutoUpgradingQuality,
+                  now.timeIntervalSince(lastAutoUpgradeAt) > 20,
+                  client.sessionState.state == "connected" else { return }
+            isAutoUpgradingQuality = true
+            lastAutoUpgradeAt = now
+            showToast("链路切换导致画面中断，正在自动重连...")
+            Task {
                 await startOrReconnect(switchDirection: false)
                 isAutoUpgradingQuality = false
             }
@@ -208,7 +233,7 @@ struct RemoteDesktopView: View {
     ) -> some View {
         ZStack {
             VideoLayerView(
-                displayLayer: client.videoRenderer.displayLayer,
+                webrtcSession: client.webrtcSession,
                 videoSize: client.videoSize,
                 zoomScale: input.zoomScale,
                 zoomOffset: input.zoomOffset
@@ -304,7 +329,7 @@ struct RemoteDesktopView: View {
                 Color.black
 
                 VideoLayerView(
-                    displayLayer: client.videoRenderer.displayLayer,
+                    webrtcSession: client.webrtcSession,
                     videoSize: client.videoSize,
                     zoomScale: input.zoomScale,
                     zoomOffset: input.zoomOffset
@@ -540,12 +565,7 @@ struct RemoteDesktopView: View {
                 highlighted: client.preferences.audioEnabled
             ) {
                 client.preferences.audioEnabled.toggle()
-                if client.preferences.audioEnabled {
-                    client.audioPlayer.start()
-                    client.audioPlayer.setMuted(false)
-                } else {
-                    client.audioPlayer.setMuted(true)
-                }
+                client.setAudioMuted(!client.preferences.audioEnabled)
             }
 
             hudIconButton(systemName: "keyboard", highlighted: keyboardVisible) {
@@ -916,14 +936,17 @@ struct ConnectionDiagnosticsSheet: View {
                          : "当前已关闭：Tailscale UDP 也交回系统/代理路由，适合连接海外主机；若连国内主机想 P2P 直连请开启。")
                 }
 
-                Section("视频流实时指标") {
+                Section("视频流实时指标（libwebrtc）") {
                     LabeledContent("当前编码", value: stats.codec.isEmpty ? "-" : stats.codec)
                     if videoSize.width > 0 && videoSize.height > 0 {
                         LabeledContent("实际分辨率", value: "\(Int(videoSize.width)) × \(Int(videoSize.height))")
                     }
                     LabeledContent("实时帧率 / 码率", value: "\(Int(stats.fps)) fps · \(stats.bitrateLabel)")
                     LabeledContent("累计帧 / 关键帧", value: "\(stats.framesReceived) / \(stats.keyframesReceived)")
-                    LabeledContent("RTX 重传恢复 / 不可恢复丢包", value: "\(stats.rtxRecovered) / \(stats.packetsLost)")
+                    LabeledContent("丢包 / NACK / PLI", value: "\(stats.packetsLost) / \(stats.nackCount) / \(stats.pliCount)")
+                    if stats.jitterBufferDelayMs > 0 {
+                        LabeledContent("JitterBuffer 缓冲延迟", value: String(format: "%.1f ms", stats.jitterBufferDelayMs))
+                    }
                 }
 
                 if stats.isRelay {

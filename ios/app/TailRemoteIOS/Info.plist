@@ -31,6 +31,8 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>TailRemote uses the local network for direct peer-to-peer WireGuard connections to your Tailscale devices.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>TailRemote uses WebRTC audio services for remote desktop audio playback.</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UILaunchScreen</key>

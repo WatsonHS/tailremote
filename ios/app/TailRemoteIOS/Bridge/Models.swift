@@ -197,8 +197,9 @@ struct DiscoveredHost: Codable, Identifiable, Equatable, Hashable {
     }
 }
 
-struct SessionConfigPayload: Encodable {
+struct NegotiateOfferPayload: Encodable {
     let hostURL: String
+    let offerSDP: String
     let displayID: String
     let fps: Int
     let audio: Bool
@@ -209,6 +210,63 @@ struct SessionConfigPayload: Encodable {
     let maxHeight: Int
     let autoResolution: Bool
     let switchDirection: Bool
+}
+
+struct NegotiateOfferResponse: Decodable {
+    let sessionID: String
+    let answerSDP: String
+    let codec: String
+    let displayID: String
+    let relayLocalPort: Int
+    let relayTSPort: Int
+    let remoteCandidate: String
+    let errorCode: String?
+    let initialPath: PeerPathInfo?
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionID
+        case answerSDP
+        case codec
+        case displayID
+        case relayLocalPort
+        case relayTSPort
+        case remoteCandidate
+        case errorCode
+        case initialPath
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID) ?? ""
+        self.answerSDP = try c.decodeIfPresent(String.self, forKey: .answerSDP) ?? ""
+        self.codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? ""
+        self.displayID = try c.decodeIfPresent(String.self, forKey: .displayID) ?? ""
+        self.relayLocalPort = try c.decodeIfPresent(Int.self, forKey: .relayLocalPort) ?? 0
+        self.relayTSPort = try c.decodeIfPresent(Int.self, forKey: .relayTSPort) ?? 0
+        self.remoteCandidate = try c.decodeIfPresent(String.self, forKey: .remoteCandidate) ?? ""
+        self.errorCode = try c.decodeIfPresent(String.self, forKey: .errorCode)
+        self.initialPath = try c.decodeIfPresent(PeerPathInfo.self, forKey: .initialPath)
+    }
+}
+
+struct UDPRelayCountersPayload: Decodable {
+    let txPackets: UInt64
+    let rxPackets: UInt64
+    let txBytes: UInt64
+    let rxBytes: UInt64
+    let txErrors: UInt64
+    let rxErrors: UInt64
+}
+
+struct RelayStatsPayload: Decodable {
+    let active: Bool
+    let sessionID: String?
+    let direct: Bool
+    let networkPath: String
+    let endpoint: String?
+    let rttMs: Double
+    let peakRttMs: Double
+    let counters: UDPRelayCountersPayload
 }
 
 struct SessionStateEvent: Codable, Equatable {
@@ -235,6 +293,45 @@ struct SessionStats: Codable, Equatable {
     let rttMs: Double
     let iceState: String
     let connState: String
+    let nackCount: UInt64
+    let pliCount: UInt64
+    let jitterBufferDelayMs: Double
+
+    init(
+        codec: String,
+        fps: Double,
+        bitrateKbps: Double,
+        framesReceived: UInt64,
+        packetsLost: UInt64,
+        rtxRecovered: UInt64,
+        keyframesReceived: UInt64,
+        direct: Bool,
+        networkPath: String,
+        endpoint: String?,
+        rttMs: Double,
+        iceState: String,
+        connState: String,
+        nackCount: UInt64 = 0,
+        pliCount: UInt64 = 0,
+        jitterBufferDelayMs: Double = 0
+    ) {
+        self.codec = codec
+        self.fps = fps
+        self.bitrateKbps = bitrateKbps
+        self.framesReceived = framesReceived
+        self.packetsLost = packetsLost
+        self.rtxRecovered = rtxRecovered
+        self.keyframesReceived = keyframesReceived
+        self.direct = direct
+        self.networkPath = networkPath
+        self.endpoint = endpoint
+        self.rttMs = rttMs
+        self.iceState = iceState
+        self.connState = connState
+        self.nackCount = nackCount
+        self.pliCount = pliCount
+        self.jitterBufferDelayMs = jitterBufferDelayMs
+    }
 
     static let empty = SessionStats(
         codec: "",
@@ -249,7 +346,10 @@ struct SessionStats: Codable, Equatable {
         endpoint: nil,
         rttMs: 0,
         iceState: "",
-        connState: ""
+        connState: "",
+        nackCount: 0,
+        pliCount: 0,
+        jitterBufferDelayMs: 0
     )
 
     var bitrateLabel: String {

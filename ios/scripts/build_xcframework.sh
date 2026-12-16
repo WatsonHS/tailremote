@@ -25,21 +25,17 @@ SIM_CLANG="$(xcrun --sdk iphonesimulator --find clang)"
 # so ONLY UDP sockets (magicsock WireGuard + STUN) bind to the active physical interface
 # when UDP direct bypass is enabled, while TCP controlplane/DERP stay Fake-IP proxy compatible.
 TS_MOD_DIR="$(cd "$CORE_DIR" && go list -m -f '{{.Dir}}' tailscale.com)"
-PION_MOD_DIR="$(cd "$CORE_DIR" && go list -m -f '{{.Dir}}' github.com/pion/webrtc/v4)"
 GO_VER="$(awk '/^go / {print $2; exit}' "$CORE_DIR/go.mod")"
 TS_PATCH_DIR="$BUILD_DIR/ts-patched"
-PION_PATCH_DIR="$BUILD_DIR/pion-webrtc-patched"
 WORK_FILE="$BUILD_DIR/go.work"
 cp -cR "$TS_MOD_DIR" "$TS_PATCH_DIR" 2>/dev/null || cp -R "$TS_MOD_DIR" "$TS_PATCH_DIR"
-cp -cR "$PION_MOD_DIR" "$PION_PATCH_DIR" 2>/dev/null || cp -R "$PION_MOD_DIR" "$PION_PATCH_DIR"
-python3 "$ROOT_DIR/scripts/patch_tailscale_magicsock.py" "$CORE_DIR" "$TS_PATCH_DIR" "$PION_PATCH_DIR"
+python3 "$ROOT_DIR/scripts/patch_tailscale_magicsock.py" "$CORE_DIR" "$TS_PATCH_DIR"
 cat > "$WORK_FILE" <<EOF
 go $GO_VER
 
 use $CORE_DIR
 
 replace tailscale.com => $TS_PATCH_DIR
-replace github.com/pion/webrtc/v4 => $PION_PATCH_DIR
 EOF
 echo "==> Using UDP-only netns workspace: $WORK_FILE (go $GO_VER)"
 

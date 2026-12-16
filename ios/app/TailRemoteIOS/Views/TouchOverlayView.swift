@@ -2,19 +2,20 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// Hosts the AVSampleBufferDisplayLayer with crisp aspect-fit scaling and zoom transforms.
+/// Hosts the zero-copy `AVSampleBufferDisplayLayer` driven by Google `libwebrtc`'s
+/// `PixelBufferVideoRenderer` with crisp aspect-fit scaling and zoom transforms.
 struct VideoLayerView: UIViewRepresentable {
-    let displayLayer: AVSampleBufferDisplayLayer
+    let webrtcSession: WebRTCSessionManager
     let videoSize: CGSize
     let zoomScale: CGFloat
     let zoomOffset: CGSize
 
     func makeUIView(context: Context) -> VideoContainerUIView {
-        let view = VideoContainerUIView(displayLayer: displayLayer)
-        return view
+        VideoContainerUIView(displayLayer: webrtcSession.displayLayer)
     }
 
     func updateUIView(_ uiView: VideoContainerUIView, context: Context) {
+        uiView.ensureLayerAttached()
         uiView.updateLayout(videoSize: videoSize, zoomScale: zoomScale, zoomOffset: zoomOffset)
     }
 }
@@ -37,6 +38,14 @@ final class VideoContainerUIView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func ensureLayerAttached() {
+        if displayLayer.superlayer !== layer {
+            displayLayer.removeFromSuperlayer()
+            layer.addSublayer(displayLayer)
+            setNeedsLayout()
+        }
+    }
+
     func updateLayout(videoSize: CGSize, zoomScale: CGFloat, zoomOffset: CGSize) {
         self.videoSize = videoSize
         self.zoomScale = zoomScale
@@ -46,6 +55,7 @@ final class VideoContainerUIView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        ensureLayerAttached()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let rect = InputController.videoFrame(

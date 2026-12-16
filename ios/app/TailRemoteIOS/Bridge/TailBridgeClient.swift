@@ -25,12 +25,14 @@ final class TailBridgeClient: ObservableObject {
     @Published var smartFailoverActive: Bool = false
     @Published var linkStatusToast: String?
     @Published var pathUpgradedToDirectCount: Int = 0
+    @Published var pathSustainedRelayDowngradeCount: Int = 0
+    @Published var mediaStallReconnectCount: Int = 0
     @Published var logs: [String] = []
 
     @Published var preferences: StreamPreferences = StreamPreferences.load() {
         didSet {
             preferences.save()
-            audioPlayer.setMuted(!preferences.audioEnabled)
+            webrtcSession.setAudioMuted(!preferences.audioEnabled)
             if oldValue.directUDPBypassProxy != preferences.directUDPBypassProxy {
                 let enabled = preferences.directUDPBypassProxy
                 NSLog("[TailRemoteIOS] directUDPBypassProxy changed -> %@", enabled ? "ON" : "OFF")
@@ -57,13 +59,58 @@ final class TailBridgeClient: ObservableObject {
         }
     }
 
-    let videoRenderer = VideoDecoderRenderer()
-    let audioPlayer = OpusAudioPlayer()
+    let webrtcSession = WebRTCSessionManager()
+
+    private final class PathMonitorState: @unchecked Sendable {
+        var defaultPathSatisfied = false
+        var defaultUsesWifi = false
+        var defaultUsesCellular = false
+        var defaultPhysicalEntries: [PhysicalInterfaceEntry] = []
+        var wifiMonitorKnown = false
+        var wifiMonitorSatisfied = false
+        var wifiMonitorInterface: String?
+        var cellularMonitorKnown = false
+        var cellularMonitorSatisfied = false
+        var cellularMonitorInterface: String?
+        var lastLoggedSnapshot: NetworkInterfaceSnapshot?
+
+        func snapshot() -> NetworkInterfaceSnapshot {
+            NetworkInterfaceSnapshot(
+                defaultPathSatisfied: defaultPathSatisfied,
+                defaultUsesWifi: defaultUsesWifi,
+                defaultUsesCellular: defaultUsesCellular,
+                defaultPhysicalInterfaces: defaultPhysicalEntries,
+                wifiMonitorKnown: wifiMonitorKnown,
+                wifiMonitorSatisfied: wifiMonitorSatisfied,
+                wifiMonitorInterface: wifiMonitorInterface,
+                cellularMonitorKnown: cellularMonitorKnown,
+                cellularMonitorSatisfied: cellularMonitorSatisfied,
+                cellularMonitorInterface: cellularMonitorInterface
+            )
+        }
+    }
 
     private let bridgeQueue = DispatchQueue(label: "com.tailremote.ios.bridge-calls", qos: .userInitiated, attributes: .concurrent)
     private let pathMonitor = NWPathMonitor()
+    private let wifiPathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
+    private let cellularPathMonitor = NWPathMonitor(requiredInterfaceType: .cellular)
     private let pathMonitorQueue = DispatchQueue(label: "com.tailremote.ios.netmon", qos: .utility)
+    private let pathMonitorState = PathMonitorState()
     private var cellularWakeConn: NWConnection?
+
+    // Latest snapshot mirrored to @MainActor for policy re-evaluation
+    private var latestNetworkSnapshot = NetworkInterfaceSnapshot(
+        defaultPathSatisfied: false,
+        defaultUsesWifi: false,
+        defaultUsesCellular: false,
+        defaultPhysicalInterfaces: [],
+        wifiMonitorKnown: false,
+        wifiMonitorSatisfied: false,
+        wifiMonitorInterface: nil,
+        cellularMonitorKnown: false,
+        cellularMonitorSatisfied: false,
+        cellularMonitorInterface: nil
+    )
 
     private var detectedWifiIf: String?
     private var detectedCellularIf: String?
@@ -76,6 +123,8 @@ final class TailBridgeClient: ObservableObject {
     private var preFailoverRTT: Double = 0
     private var lastFailoverRevertAt: Date = .distantPast
     private var pathRefreshTask: Task<Void, Never>?
+    private var interfaceSwitchRefreshTask: Task<Void, Never>?
+    private var needsHostPathRefreshOnReturn: Bool = false
 
     private var initialized = false
 
@@ -102,20 +151,53 @@ final class TailBridgeClient: ObservableObject {
     }
 
     private init() {
-        videoRenderer.onVideoSizeChanged = { [weak self] size in
+        webrtcSession.onVideoSizeChanged = { [weak self] size in
             Task { @MainActor in
                 self?.videoSize = size
             }
         }
-        videoRenderer.onNeedsKeyframe = { [weak self] in
-            self?.requestKeyframe()
-        }
-        videoRenderer.onFirstFrameRendered = { [weak self] in
+        webrtcSession.onFirstFrameRendered = { [weak self] in
             Task { @MainActor in
                 self?.firstFrameReady = true
             }
         }
-        audioPlayer.setMuted(!preferences.audioEnabled)
+        webrtcSession.onStateChanged = { [weak self] ev in
+            Task { @MainActor in
+                guard let self else { return }
+                self.sessionState = ev
+                if ev.state == "closed" || ev.state == "failed" {
+                    self.firstFrameReady = false
+                }
+            }
+        }
+        webrtcSession.onStatsUpdated = { [weak self] stats in
+            Task { @MainActor in
+                guard let self else { return }
+                self.sessionStats = stats
+                self.evaluateSmartLinkFailover(stats: stats)
+            }
+        }
+        webrtcSession.onControlEvent = { [weak self] rawJSON in
+            self?.handleControlEventJSON(rawJSON)
+        }
+        webrtcSession.onMediaStalled = { [weak self] isHardStall in
+            Task { @MainActor in
+                guard let self, self.sessionState.state == "connected" else { return }
+                if isHardStall {
+                    self.mediaStallReconnectCount += 1
+                }
+                // Never call triggerRebindAndReSTUN() on soft media stalls: tearing down
+                // UDP/DERP sockets mid-session kills Disco hole-punching and drops DERP frames.
+            }
+        }
+        webrtcSession.onLog = { [weak self] line in
+            NSLog("[TailRemoteIOS] %@", line)
+            DebugLogStore.shared.write(line)
+            Task { @MainActor in
+                self?.appendLog(line)
+            }
+        }
+        webrtcSession.setAudioMuted(!preferences.audioEnabled)
         let stateFile = URL(fileURLWithPath: stateDirectoryPath()).appendingPathComponent("tailscaled.state").path
         self.hasSignedInBefore = UserDefaults.standard.bool(forKey: Self.signedInKey) || FileManager.default.fileExists(atPath: stateFile)
         if let cachedData = UserDefaults.standard.data(forKey: Self.cachedHostsKey),
@@ -127,46 +209,91 @@ final class TailBridgeClient: ObservableObject {
         startPhysicalInterfaceMonitor()
     }
 
-    /// Uses a single default NWPathMonitor (which stays accurate even when a third-party proxy
-    /// utun VPN is active) to track Wi-Fi (en0) and Cellular (pdp_ip0). Never selects USB link-local
-    /// wiredEthernet interfaces over Wi-Fi.
+    /// Tracks physical Wi-Fi (`en0`) and Cellular (`pdp_ip0`/`pdp_ip1`) interfaces reliably even when
+    /// a third-party proxy VPN (`utun*`) is active, combining the default NWPathMonitor (route priority)
+    /// with interface-scoped Wi-Fi and Cellular monitors so turning Wi-Fi off immediately switches UDP
+    /// binding to Cellular without lingering on a stale `en0` entry.
     private func startPhysicalInterfaceMonitor() {
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            guard path.status == .satisfied else { return }
-            let wifi = path.availableInterfaces.first(where: { $0.type == .wifi && !$0.name.hasPrefix("utun") })?.name
-            let cell = path.availableInterfaces.first(where: { $0.type == .cellular && !$0.name.hasPrefix("utun") })?.name
-            let allNames = path.availableInterfaces.map(\.name).joined(separator: ",")
-            NSLog("[TailRemoteIOS] path update wifi=%@ cell=%@ (all=%@)", wifi ?? "nil", cell ?? "nil", allNames)
+        let state = pathMonitorState
+        let publishSnapshot: @Sendable () -> Void = { [weak self, state] in
+            let snapshot = state.snapshot()
+            if state.lastLoggedSnapshot != snapshot {
+                state.lastLoggedSnapshot = snapshot
+                let summary = String(
+                    format: "[netmon] defSat=%d usesWifi=%d usesCell=%d phys=[%@] wifiMon=%d(%@) cellMon=%d(%@)",
+                    snapshot.defaultPathSatisfied ? 1 : 0,
+                    snapshot.defaultUsesWifi ? 1 : 0,
+                    snapshot.defaultUsesCellular ? 1 : 0,
+                    snapshot.defaultPhysicalInterfaces.map(\.name).joined(separator: ","),
+                    snapshot.wifiMonitorSatisfied ? 1 : 0,
+                    snapshot.wifiMonitorInterface ?? "nil",
+                    snapshot.cellularMonitorSatisfied ? 1 : 0,
+                    snapshot.cellularMonitorInterface ?? "nil"
+                )
+                NSLog("[TailRemoteIOS] %@", summary)
+                DebugLogStore.shared.write(summary)
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.detectedWifiIf = wifi
-                self.wifiInterfaceAvailable = (wifi != nil)
-                self.detectedCellularIf = cell
-                self.cellularInterfaceAvailable = (cell != nil)
-                if wifi == nil && self.smartFailoverActive {
-                    self.smartFailoverActive = false
-                    self.failoverConfirmed = false
-                }
+                self.latestNetworkSnapshot = snapshot
                 self.applyPreferredPhysicalInterface()
             }
         }
+
+        pathMonitor.pathUpdateHandler = { [state] path in
+            state.defaultPathSatisfied = (path.status == .satisfied)
+            state.defaultUsesWifi = path.usesInterfaceType(.wifi)
+            state.defaultUsesCellular = path.usesInterfaceType(.cellular)
+            state.defaultPhysicalEntries = NetworkInterfaceSnapshot.physicalEntries(from: path)
+            publishSnapshot()
+        }
+
+        wifiPathMonitor.pathUpdateHandler = { [state] path in
+            state.wifiMonitorKnown = true
+            state.wifiMonitorSatisfied = (path.status == .satisfied)
+            state.wifiMonitorInterface = path.availableInterfaces
+                .first(where: { $0.type == .wifi && !NetworkInterfaceSnapshot.isIgnoredInterfaceName($0.name) })?.name
+            publishSnapshot()
+        }
+
+        cellularPathMonitor.pathUpdateHandler = { [state] path in
+            state.cellularMonitorKnown = true
+            state.cellularMonitorSatisfied = (path.status == .satisfied)
+            state.cellularMonitorInterface = path.availableInterfaces
+                .first(where: { $0.type == .cellular && !NetworkInterfaceSnapshot.isIgnoredInterfaceName($0.name) })?.name
+            publishSnapshot()
+        }
+
         pathMonitor.start(queue: pathMonitorQueue)
+        wifiPathMonitor.start(queue: pathMonitorQueue)
+        cellularPathMonitor.start(queue: pathMonitorQueue)
     }
 
     private func applyPreferredPhysicalInterface() {
-        let wantsCellular = (preferences.linkPolicy == .forceCellular || smartFailoverActive) && preferences.directUDPBypassProxy
+        let selection = PhysicalInterfaceSelector.select(
+            snapshot: latestNetworkSnapshot,
+            linkPolicy: preferences.linkPolicy,
+            directUDPBypassProxy: preferences.directUDPBypassProxy,
+            smartFailoverActive: smartFailoverActive
+        )
 
-        if wantsCellular, cellularInterfaceAvailable || detectedCellularIf != nil {
-            let cellIf = detectedCellularIf ?? "pdp_ip0"
-            activateCellularKeepAwake(fallbackIfName: cellIf)
-            pushPhysicalInterfaceToGo(cellIf)
-            return
+        self.detectedWifiIf = selection.wifiInterface
+        self.wifiInterfaceAvailable = selection.wifiAvailable
+        self.detectedCellularIf = selection.cellularInterface
+        self.cellularInterfaceAvailable = selection.cellularAvailable
+
+        if selection.shouldClearSmartFailover {
+            self.smartFailoverActive = false
+            self.failoverConfirmed = false
         }
 
-        releaseCellularKeepAwake()
-        // Always prefer Wi-Fi (en0) over Cellular (pdp_ip0), and ignore USB link-local wiredEthernet.
-        let chosen = detectedWifiIf ?? detectedCellularIf
-        if let chosen {
+        if selection.needsCellularKeepAwake, let cell = selection.selectedInterface {
+            activateCellularKeepAwake(fallbackIfName: cell)
+        } else {
+            releaseCellularKeepAwake()
+        }
+
+        if let chosen = selection.selectedInterface {
             pushPhysicalInterfaceToGo(chosen)
         }
     }
@@ -175,10 +302,69 @@ final class TailBridgeClient: ObservableObject {
         if activePhysicalInterface == ifName {
             return
         }
+        let previous = activePhysicalInterface
         activePhysicalInterface = ifName
-        NSLog("[TailRemoteIOS] active UDP physical interface -> %@ (wifi=%@, cell=%@, failover=%@)",
-              ifName, detectedWifiIf ?? "nil", detectedCellularIf ?? "nil", smartFailoverActive ? "ON" : "OFF")
+        let msg = String(
+            format: "[netmon] active UDP physical interface -> %@ (wifi=%@, cell=%@, failover=%@)",
+            ifName, detectedWifiIf ?? "nil", detectedCellularIf ?? "nil", smartFailoverActive ? "ON" : "OFF"
+        )
+        NSLog("[TailRemoteIOS] %@", msg)
+        DebugLogStore.shared.write(msg)
         Self.withCStringArg(ifName) { tb_set_default_interface($0) }
+
+        // After switching physical links (e.g. Wi-Fi en0 <-> 5G pdp_ip0), cached host badges
+        // ("P2P 直连 14ms" from Wi-Fi) become stale. Re-probe host paths once tsnet finishes
+        // rebinding so the host list always reflects real 5G/Wi-Fi direct vs relay status.
+        if !previous.isEmpty && nodeStatus.isRunning {
+            if sessionState.state == "connected" || sessionState.state == "connecting" {
+                needsHostPathRefreshOnReturn = true
+            } else {
+                scheduleInterfaceSwitchPathRefresh()
+            }
+        }
+    }
+
+    private func scheduleInterfaceSwitchPathRefresh() {
+        interfaceSwitchRefreshTask?.cancel()
+        interfaceSwitchRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled, let self, self.nodeStatus.isRunning else { return }
+            guard self.sessionState.state != "connected", self.sessionState.state != "connecting" else {
+                self.needsHostPathRefreshOnReturn = true
+                return
+            }
+            await self.reprobeDiscoveredHostPaths()
+        }
+    }
+
+    /// Lightweight re-probe of every known TailRemote host's live Direct P2P vs DERP Relay path
+    /// after a network interface switch (without blocking the UI or discarding known hosts).
+    func reprobeDiscoveredHostPaths() async {
+        guard nodeStatus.isRunning, !discoveredHosts.isEmpty else { return }
+        var updated = discoveredHosts
+        var changed = false
+        for idx in updated.indices where updated[idx].tailRemoteAvailable {
+            let target = updated[idx].url.isEmpty ? updated[idx].tailscaleIP : updated[idx].url
+            guard !target.isEmpty else { continue }
+            if let info = try? await probePeerPath(hostURL: target) {
+                let rtt = info.rttMs > 0 ? max(1, Int64(info.rttMs.rounded())) : updated[idx].probeLatencyMs
+                let newPath = info.networkPath.isEmpty ? updated[idx].networkPath : info.networkPath
+                if updated[idx].networkPath != newPath || updated[idx].probeLatencyMs != rtt {
+                    updated[idx].networkPath = newPath
+                    updated[idx].probeLatencyMs = rtt
+                    changed = true
+                    let line = String(format: "[discover] interface-switch reprobe %@ -> %@ (%lldms)", updated[idx].name, newPath, rtt)
+                    NSLog("[TailRemoteIOS] %@", line)
+                    DebugLogStore.shared.write(line)
+                }
+            }
+        }
+        if changed {
+            discoveredHosts = updated
+            if let encoded = try? JSONEncoder().encode(updated) {
+                UserDefaults.standard.set(encoded, forKey: Self.cachedHostsKey)
+            }
+        }
     }
 
     /// Keeps iOS Cellular PDP context (pdp_ip0 / pdp_ip1) awake while system Wi-Fi remains connected,
@@ -376,72 +562,17 @@ final class TailBridgeClient: ObservableObject {
             }
         }
 
-        cbs.on_session_state = { ctx, jsonCStr in
-            guard let ctx, let jsonCStr else { return }
-            let client = Unmanaged<TailBridgeClient>.fromOpaque(ctx).takeUnretainedValue()
-            let data = Data(String(cString: jsonCStr).utf8)
-            if let ev = try? JSONDecoder().decode(SessionStateEvent.self, from: data) {
-                Task { @MainActor in
-                    client.sessionState = ev
-                    if ev.state == "closed" || ev.state == "failed" {
-                        client.firstFrameReady = false
-                    }
-                }
-            }
-        }
-
-        cbs.on_session_stats = { ctx, jsonCStr in
-            guard let ctx, let jsonCStr else { return }
-            let client = Unmanaged<TailBridgeClient>.fromOpaque(ctx).takeUnretainedValue()
-            let data = Data(String(cString: jsonCStr).utf8)
-            if let stats = try? JSONDecoder().decode(SessionStats.self, from: data) {
-                Task { @MainActor in
-                    client.sessionStats = stats
-                    client.evaluateSmartLinkFailover(stats: stats)
-                }
-            }
-        }
-
         cbs.on_control_event = { ctx, jsonCStr in
             guard let ctx, let jsonCStr else { return }
             let client = Unmanaged<TailBridgeClient>.fromOpaque(ctx).takeUnretainedValue()
-            let data = Data(String(cString: jsonCStr).utf8)
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let type = obj["type"] as? String {
-                Task { @MainActor in
-                    if type == "cursor-shape", let cursor = obj["cursor"] as? String {
-                        client.remoteCursorShape = cursor
-                    } else if type == "path-upgraded-to-direct" {
-                        NSLog("[TailRemoteIOS] control event: path-upgraded-to-direct")
-                        client.pathUpgradedToDirectCount += 1
-                    }
-                }
-            }
-        }
-
-        // High-frequency media callbacks bypass MainActor and go straight to dedicated decode queues!
-        cbs.on_video_frame = { ctx, codec, dataPtr, length, ptsMicros, isKeyframe in
-            guard let ctx, let dataPtr, length > 0 else { return }
-            let client = Unmanaged<TailBridgeClient>.fromOpaque(ctx).takeUnretainedValue()
-            client.videoRenderer.enqueueFrame(
-                codecRaw: codec,
-                bytes: dataPtr,
-                length: Int(length),
-                ptsMicros: ptsMicros,
-                isKeyframe: isKeyframe != 0
-            )
-        }
-
-        cbs.on_audio_frame = { ctx, dataPtr, length, _ in
-            guard let ctx, let dataPtr, length > 0 else { return }
-            let client = Unmanaged<TailBridgeClient>.fromOpaque(ctx).takeUnretainedValue()
-            client.audioPlayer.enqueueOpusPacket(bytes: dataPtr, length: Int(length))
+            client.handleControlEventJSON(String(cString: jsonCStr))
         }
 
         cbs.on_log = { ctx, logCStr in
             guard let ctx, let logCStr else { return }
             let client = Unmanaged<TailBridgeClient>.fromOpaque(ctx).takeUnretainedValue()
             let line = String(cString: logCStr)
+            DebugLogStore.shared.write(line)
             if line.hasPrefix("[discover]") || line.hasPrefix("[session]") || line.hasPrefix("[webrtc]") || line.hasPrefix("[netns]") || line.hasPrefix("[dial]") || line.hasPrefix("[tsnet") {
                 NSLog("[TailRemoteIOS] %@", line)
             }
@@ -451,6 +582,44 @@ final class TailBridgeClient: ObservableObject {
         }
 
         tb_init(cbs)
+    }
+
+    private nonisolated func handleControlEventJSON(_ raw: String) {
+        let data = Data(raw.utf8)
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = obj["type"] as? String else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if type == "cursor-shape", let cursor = obj["cursor"] as? String {
+                self.remoteCursorShape = cursor
+            } else if type == "path-upgraded-to-direct" {
+                NSLog("[TailRemoteIOS] control event: path-upgraded-to-direct")
+                DebugLogStore.shared.write("[ctrl] path-upgraded-to-direct")
+                self.pathUpgradedToDirectCount += 1
+            } else if type == "path-degraded-to-relay" {
+                NSLog("[TailRemoteIOS] control event: path-degraded-to-relay")
+                DebugLogStore.shared.write("[ctrl] path-degraded-to-relay")
+                self.linkStatusToast = "已切换蜂窝/中转，自动降码率并尝试 5G P2P 打洞..."
+                self.webrtcSession.requestKeyframe()
+            } else if type == "path-sustained-relay" {
+                let rtt = (obj["rttMs"] as? Double) ?? 0
+                NSLog("[TailRemoteIOS] control event: path-sustained-relay (rtt=%.0fms)", rtt)
+                DebugLogStore.shared.write(String(format: "[ctrl] path-sustained-relay rtt=%.0fms", rtt))
+                self.pathSustainedRelayDowngradeCount += 1
+            } else if type == "path-restored-direct" {
+                let rtt = (obj["rttMs"] as? Double) ?? 0
+                NSLog("[TailRemoteIOS] control event: path-restored-direct (rtt=%.0fms)", rtt)
+                DebugLogStore.shared.write(String(format: "[ctrl] path-restored-direct rtt=%.0fms", rtt))
+                if rtt > 0 {
+                    self.linkStatusToast = "已恢复 P2P 直连（\(Int(rtt.rounded()))ms），恢复高码率画质"
+                } else {
+                    self.linkStatusToast = "已恢复 P2P 直连，恢复高码率画质"
+                }
+                self.webrtcSession.requestKeyframe()
+            }
+        }
     }
 
     private func appendLog(_ line: String) {
@@ -665,19 +834,13 @@ final class TailBridgeClient: ObservableObject {
         }
     }
 
-    // MARK: - WebRTC Remote Desktop Session
+    // MARK: - WebRTC Remote Desktop Session (Google libwebrtc + Go tsnet UDP Relay)
 
     func connectSession(hostURL: String, displayID: String = "", switchDirection: Bool = false) async throws {
-        videoRenderer.reset()
         firstFrameReady = false
         sessionStats = .empty
         sessionState = SessionStateEvent(state: "connecting", sessionID: nil, codec: nil, error: nil, errorCode: nil)
-
-        if preferences.audioEnabled {
-            audioPlayer.start()
-        } else {
-            audioPlayer.stop()
-        }
+        webrtcSession.setAudioMuted(!preferences.audioEnabled)
 
         let matchedPeer = discoveredHosts.first(where: {
             $0.url.caseInsensitiveCompare(hostURL) == .orderedSame ||
@@ -686,73 +849,148 @@ final class TailBridgeClient: ObservableObject {
         let isLikelyRelay = matchedPeer.map { !$0.isDirect && $0.networkPath.hasPrefix("relay:") } ?? false
         let dims = preferences.resolution.maxDimensions(isRelay: isLikelyRelay)
 
-        let payload = SessionConfigPayload(
-            hostURL: hostURL,
-            displayID: displayID,
-            fps: isLikelyRelay ? min(preferences.fps, 60) : preferences.fps,
-            audio: preferences.audioEnabled,
-            showCursor: false,
-            codec: preferences.codec.rawValue,
-            maxBitrateMbps: preferences.dataSaver ? 3 : preferences.bitrateCap.rawValue,
-            maxWidth: dims.width,
-            maxHeight: dims.height,
-            autoResolution: preferences.resolution == .auto,
-            switchDirection: switchDirection
-        )
+        let desiredFPS = isLikelyRelay ? min(preferences.fps, 60) : preferences.fps
+        let desiredAudio = preferences.audioEnabled
+        let desiredCodec = preferences.codec.rawValue
+        let desiredBitrate = preferences.dataSaver ? 3 : preferences.bitrateCap.rawValue
+        let autoResolution = preferences.resolution == .auto
+
+        do {
+            try await webrtcSession.connect(
+                preferredCodec: desiredCodec,
+                audioEnabled: desiredAudio,
+                negotiateOffer: { [weak self] localOfferSDP in
+                    guard let self else {
+                        throw NSError(domain: "TailBridge", code: -10, userInfo: [NSLocalizedDescriptionKey: "Client deallocated"])
+                    }
+                    return try await self.negotiateRelayOffer(
+                        NegotiateOfferPayload(
+                            hostURL: hostURL,
+                            offerSDP: localOfferSDP,
+                            displayID: displayID,
+                            fps: desiredFPS,
+                            audio: desiredAudio,
+                            showCursor: false,
+                            codec: desiredCodec,
+                            maxBitrateMbps: desiredBitrate,
+                            maxWidth: dims.width,
+                            maxHeight: dims.height,
+                            autoResolution: autoResolution,
+                            switchDirection: switchDirection
+                        )
+                    )
+                },
+                fetchRelayStats: { [weak self] in
+                    guard let self else { return nil }
+                    return try? await self.callBridgeJSON { tb_relay_stats_json() }
+                }
+            )
+        } catch let bridgeErr as RelayNegotiateError {
+            bridgeQueue.async { tb_relay_close_session() }
+            sessionState = SessionStateEvent(
+                state: "failed",
+                sessionID: nil,
+                codec: nil,
+                error: bridgeErr.message,
+                errorCode: bridgeErr.errorCode
+            )
+            throw bridgeErr
+        } catch {
+            bridgeQueue.async { tb_relay_close_session() }
+            sessionState = SessionStateEvent(
+                state: "failed",
+                sessionID: nil,
+                codec: nil,
+                error: error.localizedDescription,
+                errorCode: nil
+            )
+            throw error
+        }
+    }
+
+    private struct RelayNegotiateError: LocalizedError {
+        let message: String
+        let errorCode: String?
+        var errorDescription: String? { message }
+    }
+
+    private func negotiateRelayOffer(_ payload: NegotiateOfferPayload) async throws -> NegotiateOfferResponse {
         let encoded = try JSONEncoder().encode(payload)
         let jsonStr = String(decoding: encoded, as: UTF8.self)
-
-        let _: Bool = try await callBridgeJSON {
-            Self.withCStringArg(jsonStr) { tb_session_connect($0) }
+        return try await withCheckedThrowingContinuation { cont in
+            bridgeQueue.async {
+                guard let cstr = Self.withCStringArg(jsonStr, { tb_relay_negotiate_offer_json($0) }) else {
+                    cont.resume(throwing: RelayNegotiateError(message: "Empty relay negotiate response", errorCode: nil))
+                    return
+                }
+                let raw = String(cString: cstr)
+                tb_free_string(cstr)
+                do {
+                    let env = try JSONDecoder().decode(BridgeEnvelope<NegotiateOfferResponse>.self, from: Data(raw.utf8))
+                    if env.ok, let resp = env.data {
+                        cont.resume(returning: resp)
+                    } else {
+                        let msg = env.error ?? "Unknown relay negotiation error"
+                        let code = env.data?.errorCode
+                        cont.resume(throwing: RelayNegotiateError(message: msg, errorCode: code))
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
         }
     }
 
     func disconnectSession() {
+        webrtcSession.disconnect()
         bridgeQueue.async {
-            tb_session_disconnect()
+            tb_relay_close_session()
         }
-        videoRenderer.reset()
-        audioPlayer.stop()
         firstFrameReady = false
         sessionState = .idle
         sessionStats = .empty
         resetSmartFailoverState(revertInterface: true)
+        if needsHostPathRefreshOnReturn {
+            needsHostPathRefreshOnReturn = false
+            scheduleInterfaceSwitchPathRefresh()
+        }
+    }
+
+    func setAudioMuted(_ muted: Bool) {
+        webrtcSession.setAudioMuted(muted)
+    }
+
+    func recoverVideoFromBackground() {
+        webrtcSession.recoverFromBackground()
     }
 
     nonisolated func requestKeyframe() {
-        tb_session_request_keyframe()
+        webrtcSession.requestKeyframe()
     }
 
-    // MARK: - Low-Latency Input Forwarding
+    // MARK: - Low-Latency Input Forwarding (Direct to libwebrtc DataChannel, Zero CGO)
 
     nonisolated func sendMouseMove(x: Double, y: Double, modifiers: UInt8, dragging: Bool) {
-        tb_session_send_mouse_move(x, y, modifiers, dragging ? 1 : 0)
+        webrtcSession.sendMouseMove(x: x, y: y, modifiers: modifiers, dragging: dragging)
     }
 
     nonisolated func sendMouseButton(down: Bool, button: UInt8, x: Double, y: Double, modifiers: UInt8) {
-        tb_session_send_mouse_button(down ? 1 : 0, button, x, y, modifiers)
+        webrtcSession.sendMouseButton(down: down, button: button, x: x, y: y, modifiers: modifiers)
     }
 
     nonisolated func sendWheel(x: Double, y: Double, dx: Float, dy: Float, isPixel: Bool = true, hasCoords: Bool = true, modifiers: UInt8 = 0) {
-        tb_session_send_wheel(x, y, dx, dy, isPixel ? 1 : 0, hasCoords ? 1 : 0, modifiers)
+        webrtcSession.sendWheel(x: x, y: y, dx: dx, dy: dy, isPixel: isPixel, hasCoords: hasCoords, modifiers: modifiers)
     }
 
     nonisolated func sendKey(down: Bool, code: String, modifiers: UInt8, isRepeat: Bool = false) {
-        Self.withCStringArg(code) { cstr in
-            tb_session_send_key(down ? 1 : 0, cstr, modifiers, isRepeat ? 1 : 0)
-        }
+        webrtcSession.sendKey(down: down, code: code, modifiers: modifiers, isRepeat: isRepeat)
     }
 
     nonisolated func sendText(_ text: String) {
-        guard !text.isEmpty else { return }
-        Self.withCStringArg(text) { cstr in
-            tb_session_send_text(cstr)
-        }
+        webrtcSession.sendText(text)
     }
 
     nonisolated func sendMagnify(phase: String, x: Double, y: Double, amount: Double) {
-        Self.withCStringArg(phase) { cstr in
-            tb_session_send_magnify(cstr, x, y, amount)
-        }
+        webrtcSession.sendMagnify(phase: phase, x: x, y: y, amount: amount)
     }
 }

@@ -1,0 +1,857 @@
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// NegotiateRequest is sent from Swift (WebRTCSessionManager) to Go TailBridge so Go can:
+// 1. Probe the live Tailscale path and select optimal Auto resolution / bitrate caps.
+// 2. Bind a loopback <-> tsnet transparent UDP relay.
+// 3. Rewrite Offer SDP candidates to the tsnet socket and POST /api/offer over tsnet HTTPS.
+// 4. Rewrite Answer SDP candidates to 127.0.0.1:<relayLocalPort> for Google libwebrtc.
+type NegotiateRequest struct {
+	HostURL         string `json:"hostURL"`
+	OfferSDP        string `json:"offerSDP"`
+	DisplayID       string `json:"displayID"`
+	FPS             int    `json:"fps"`
+	Audio           bool   `json:"audio"`
+	ShowCursor      bool   `json:"showCursor"`
+	Codec           string `json:"codec"`           // "auto", "H265", "H264"
+	MaxBitrateMbps  int    `json:"maxBitrateMbps"`  // 0 = auto, 3 = data saver
+	MaxWidth        int    `json:"maxWidth"`        // e.g. 3840
+	MaxHeight       int    `json:"maxHeight"`       // e.g. 2160
+	AutoResolution  bool   `json:"autoResolution"`  // 4K on Direct P2P vs 1920x1200 on Relay
+	SwitchDirection bool   `json:"switchDirection"` // override reverse-control warning
+}
+
+// NegotiateResponse returns the rewritten Answer SDP and session metadata to Swift.
+type NegotiateResponse struct {
+	SessionID       string        `json:"sessionID"`
+	AnswerSDP       string        `json:"answerSDP"`
+	Codec           string        `json:"codec"`
+	DisplayID       string        `json:"displayID"`
+	RelayLocalPort  int           `json:"relayLocalPort"`
+	RelayTSPort     int           `json:"relayTSPort"`
+	RemoteCandidate string        `json:"remoteCandidate"`
+	ErrorCode       string        `json:"errorCode,omitempty"`
+	InitialPath     *PeerPathInfo `json:"initialPath,omitempty"`
+}
+
+// RelayStats exposes live Tailscale path + transparent UDP relay counters for Swift stats merging.
+type RelayStats struct {
+	Active      bool             `json:"active"`
+	SessionID   string           `json:"sessionID,omitempty"`
+	Direct      bool             `json:"direct"`
+	NetworkPath string           `json:"networkPath"`
+	Endpoint    string           `json:"endpoint,omitempty"`
+	RTTMs       float64          `json:"rttMs"`
+	PeakRTTMs   float64          `json:"peakRttMs"`
+	Counters    UDPRelayCounters `json:"counters"`
+}
+
+type RelayCallbacks struct {
+	OnControl func(rawJSON string)
+	OnLog     func(line string)
+}
+
+type rttSample struct {
+	at    time.Time
+	rttMs float64
+}
+
+// RelaySession manages the active Tailscale signaling + transparent UDP relay for libwebrtc.
+type RelaySession struct {
+	node      *Node
+	callbacks RelayCallbacks
+
+	mu                  sync.Mutex
+	relay               *UDPRelay
+	cancel              context.CancelFunc
+	hostBaseURL         string
+	sessionID           string
+	userMaxBitrateMbps  int
+	userFPS             int
+	autoResolution      bool
+	startedAtRelayRes   bool
+	throttledForRelay   bool
+	relaySince          time.Time
+	sentSustainedRelay  bool
+	appliedBitrateMbps  int // -1 = unset, 0 = uncapped, >0 = Mbps cap
+	appliedFPS          int
+	httpClientOverride  *http.Client // optional override for unit tests
+	probeTrigger        chan struct{}
+
+	pathMu     sync.Mutex
+	lastPath   *PeerPathInfo
+	rttHistory []rttSample
+}
+
+func NewRelaySession(node *Node, cb RelayCallbacks) *RelaySession {
+	return &RelaySession{
+		node:               node,
+		callbacks:          cb,
+		appliedBitrateMbps: -1,
+		probeTrigger:       make(chan struct{}, 1),
+	}
+}
+
+func (s *RelaySession) logf(format string, args ...any) {
+	if s.callbacks.OnLog != nil {
+		s.callbacks.OnLog(fmt.Sprintf(format, args...))
+	}
+}
+
+func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateResponse, error) {
+	s.Close()
+
+	srv := s.node.Server()
+	if srv == nil {
+		return nil, errors.New("tailscale node is not running")
+	}
+	v4, v6 := srv.TailscaleIPs()
+	if !v4.IsValid() && !v6.IsValid() {
+		return nil, errors.New("tailscale node has no tailnet IP yet; finish login first")
+	}
+	if strings.TrimSpace(reqCfg.OfferSDP) == "" {
+		return nil, errors.New("empty local offer SDP")
+	}
+
+	baseURL, err := s.node.NormalizeHostURL(reqCfg.HostURL)
+	if err != nil {
+		return nil, err
+	}
+	httpClient, err := s.node.HTTPClient(false)
+	if err != nil {
+		return nil, err
+	}
+
+	if reqCfg.FPS <= 0 {
+		reqCfg.FPS = 60
+	}
+	if reqCfg.MaxWidth <= 0 {
+		reqCfg.MaxWidth = 3840
+	}
+	if reqCfg.MaxHeight <= 0 {
+		reqCfg.MaxHeight = 2160
+	}
+
+	userFPS := normalizeSupportedFPS(reqCfg.FPS)
+	userMaxBitrate := reqCfg.MaxBitrateMbps
+	startedAtRelayRes := false
+	throttledForRelay := false
+
+	// Probe live Tailscale path BEFORE posting /api/offer so Auto resolution and bitrate
+	// always reflect real-time Direct P2P (LAN vs Wi-Fi WAN vs 5G Cellular) vs DERP Relay status.
+	onCellular := s.node != nil && s.node.IsOnCellular()
+	liveProbeCtx, liveProbeCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	initialPath, probeErr := s.node.ProbePeerPath(liveProbeCtx, baseURL)
+	liveProbeCancel()
+	if probeErr == nil && initialPath != nil {
+		isRelay := !initialPath.Direct && strings.HasPrefix(initialPath.NetworkPath, "relay:")
+		if reqCfg.AutoResolution {
+			if isRelay {
+				if initialPath.RTTMs >= 200.0 {
+					// High-RTT overseas DERP (e.g. sfo/sea): cap resolution to 1280x720@30fps
+					// so keyframes stay small and stream remains responsive under <2 Mbps.
+					reqCfg.MaxWidth = 1280
+					reqCfg.MaxHeight = 720
+				} else {
+					reqCfg.MaxWidth = 1920
+					reqCfg.MaxHeight = 1200
+				}
+				startedAtRelayRes = true
+				if reqCfg.FPS > 30 {
+					reqCfg.FPS = 30
+				}
+			} else if initialPath.Direct {
+				if onCellular || initialPath.RTTMs >= 25.0 {
+					// 5G Cellular / higher-RTT WAN Direct P2P: 1920x1200@60fps keeps unpaced host
+					// I-frame micro-bursts small enough to avoid carrier CGNAT / 5G RLC tail drops
+					// while staying razor-sharp on iPhone Duo's display.
+					reqCfg.MaxWidth = 1920
+					reqCfg.MaxHeight = 1200
+				} else if initialPath.RTTMs >= 12.0 {
+					// Low-RTT Wi-Fi WAN Direct P2P (e.g. 14-24ms city-wide fiber): crisp 1440p60.
+					reqCfg.MaxWidth = 2560
+					reqCfg.MaxHeight = 1440
+				} else {
+					// LAN Direct P2P (<12ms): full native 4K60.
+					reqCfg.MaxWidth = 3840
+					reqCfg.MaxHeight = 2160
+				}
+			}
+		}
+		relayCap := relayTargetBitrateMbps(initialPath.RTTMs)
+		directCap := directTargetBitrateMbps(initialPath.RTTMs, onCellular)
+		if reqCfg.MaxBitrateMbps == 0 {
+			if isRelay {
+				reqCfg.MaxBitrateMbps = relayCap
+				throttledForRelay = true
+			} else if initialPath.Direct {
+				reqCfg.MaxBitrateMbps = directCap
+			}
+		} else if isRelay && reqCfg.MaxBitrateMbps > relayCap {
+			reqCfg.MaxBitrateMbps = relayCap
+			throttledForRelay = true
+		}
+		if isRelay {
+			s.logf("[session] live path is %s (%.0fms, cell=%v) -> %dx%d@%dfps cap=%dMbps",
+				initialPath.NetworkPath, initialPath.RTTMs, onCellular, reqCfg.MaxWidth, reqCfg.MaxHeight, reqCfg.FPS, reqCfg.MaxBitrateMbps)
+		} else if initialPath.Direct {
+			s.logf("[session] live path is Direct P2P (%s, %.0fms, cell=%v) -> %dx%d@%dfps cap=%dMbps",
+				initialPath.Endpoint, initialPath.RTTMs, onCellular, reqCfg.MaxWidth, reqCfg.MaxHeight, reqCfg.FPS, reqCfg.MaxBitrateMbps)
+		}
+	}
+
+	// Resolve primary displayID automatically when omitted.
+	if strings.TrimSpace(reqCfg.DisplayID) == "" {
+		stCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		hs, err := fetchHostStatusWithClient(stCtx, httpClient, baseURL)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range hs.Displays {
+			if d.Primary {
+				reqCfg.DisplayID = d.ID
+				break
+			}
+		}
+		if reqCfg.DisplayID == "" && len(hs.Displays) > 0 {
+			reqCfg.DisplayID = hs.Displays[0].ID
+		}
+		if reqCfg.DisplayID == "" {
+			return nil, errors.New("remote host reported no available displays")
+		}
+	}
+
+	// Pre-seed local loopback peer if libwebrtc already gathered 127.0.0.1:<port>.
+	localLoopbackPeer, _ := ExtractLoopbackCandidate(reqCfg.OfferSDP)
+	relay, err := NewTSNetUDPRelay(srv, localLoopbackPeer)
+	if err != nil {
+		return nil, err
+	}
+
+	rewrittenOffer, err := RewriteOfferSDP(reqCfg.OfferSDP, relay.TSNetIP(), relay.TSNetPort())
+	if err != nil {
+		relay.Close()
+		return nil, err
+	}
+
+	codecPref := strings.ToUpper(strings.TrimSpace(reqCfg.Codec))
+	if codecPref == "" {
+		codecPref = "AUTO"
+	}
+	offerBody := map[string]any{
+		"sdp":        rewrittenOffer,
+		"displayID":  reqCfg.DisplayID,
+		"fps":        reqCfg.FPS,
+		"audio":      reqCfg.Audio,
+		"showCursor": reqCfg.ShowCursor,
+		"maxWidth":   reqCfg.MaxWidth,
+		"maxHeight":  reqCfg.MaxHeight,
+	}
+	if reqCfg.MaxBitrateMbps > 0 {
+		offerBody["maxBitrateMbps"] = reqCfg.MaxBitrateMbps
+	}
+	if codecPref == "H265" || codecPref == "HEVC" {
+		offerBody["codec"] = "H265"
+		offerBody["preferredCodec"] = "H265"
+		offerBody["hevcLevel"] = 156
+	} else if codecPref == "H264" {
+		offerBody["codec"] = "H264"
+		offerBody["preferredCodec"] = "H264"
+	} else {
+		offerBody["preferredCodec"] = "H265"
+		offerBody["hevcLevel"] = 156
+	}
+	if reqCfg.SwitchDirection {
+		offerBody["switchDirection"] = true
+	}
+
+	rawOffer, _ := json.Marshal(offerBody)
+	reqCtx, reqCancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer reqCancel()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURL+"/api/offer", bytes.NewReader(rawOffer))
+	if err != nil {
+		relay.Close()
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Origin", baseURL)
+
+	resp, err := httpClient.Do(httpReq)
+	if err != nil {
+		relay.Close()
+		return nil, err
+	}
+	respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	resp.Body.Close()
+	if readErr != nil {
+		relay.Close()
+		return nil, readErr
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		relay.Close()
+		var errPayload struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		_ = json.Unmarshal(respBytes, &errPayload)
+		msg := errPayload.Error
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		}
+		if errPayload.Code != "" {
+			// Return structured response with ErrorCode so Swift can show reverse-control prompt cleanly.
+			return &NegotiateResponse{ErrorCode: errPayload.Code}, errors.New(msg)
+		}
+		return nil, errors.New(msg)
+	}
+
+	var answer struct {
+		SessionID string `json:"sessionID"`
+		SDP       string `json:"sdp"`
+	}
+	if err := json.Unmarshal(respBytes, &answer); err != nil || answer.SDP == "" {
+		relay.Close()
+		return nil, errors.New("invalid SDP answer from TailRemote host")
+	}
+
+	candidates := ExtractRemoteCandidates(answer.SDP)
+	remoteTarget := SelectRemoteCandidate(candidates, relay.TSNetIP().Is4())
+	if remoteTarget == nil {
+		relay.Close()
+		return nil, errors.New("host SDP answer contained no reachable UDP candidate")
+	}
+	relay.SetRemoteAddr(remoteTarget)
+
+	rewrittenAnswer, err := RewriteAnswerSDP(answer.SDP, "127.0.0.1", relay.LocalPort())
+	if err != nil {
+		relay.Close()
+		return nil, err
+	}
+
+	detectedCodec := DetectAnswerVideoCodec(answer.SDP)
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+
+	s.mu.Lock()
+	s.relay = relay
+	s.cancel = sessCancel
+	s.hostBaseURL = baseURL
+	s.sessionID = answer.SessionID
+	s.userMaxBitrateMbps = userMaxBitrate
+	s.userFPS = userFPS
+	s.autoResolution = reqCfg.AutoResolution
+	s.startedAtRelayRes = startedAtRelayRes
+	s.throttledForRelay = throttledForRelay
+	s.relaySince = time.Time{}
+	s.sentSustainedRelay = false
+	s.appliedBitrateMbps = reqCfg.MaxBitrateMbps
+	s.appliedFPS = normalizeSupportedFPS(reqCfg.FPS)
+	s.mu.Unlock()
+
+	s.pathMu.Lock()
+	s.lastPath = initialPath
+	s.rttHistory = nil
+	if initialPath != nil && initialPath.RTTMs > 0 {
+		s.rttHistory = []rttSample{{at: time.Now(), rttMs: initialPath.RTTMs}}
+	}
+	s.pathMu.Unlock()
+
+	s.logf("[session] libwebrtc relay ready: 127.0.0.1:%d <-> %s:%d <-> %s (codec=%s sid=%s)",
+		relay.LocalPort(), relay.TSNetIP(), relay.TSNetPort(), remoteTarget.String(), detectedCodec, answer.SessionID)
+
+	go s.pathMonitorLoop(sessCtx, baseURL)
+
+	return &NegotiateResponse{
+		SessionID:       answer.SessionID,
+		AnswerSDP:       rewrittenAnswer,
+		Codec:           detectedCodec,
+		DisplayID:       reqCfg.DisplayID,
+		RelayLocalPort:  relay.LocalPort(),
+		RelayTSPort:     relay.TSNetPort(),
+		RemoteCandidate: remoteTarget.String(),
+		InitialPath:     initialPath,
+	}, nil
+}
+
+func relayTargetBitrateMbps(rttMs float64) int {
+	switch {
+	case rttMs >= 200.0:
+		return 2
+	case rttMs >= 100.0:
+		return 4
+	default:
+		return 5
+	}
+}
+
+// directTargetBitrateMbps selects a safe Auto bitrate cap for Direct P2P based on link RTT and
+// whether the client is on 5G cellular (prevents unpaced host 4K micro-bursts from causing
+// tail-drop loss avalanches over broadband uplink + 5G RLC queues).
+func directTargetBitrateMbps(rttMs float64, onCellular bool) int {
+	switch {
+	case onCellular && rttMs >= 25.0:
+		return 8
+	case onCellular:
+		return 10
+	case rttMs >= 25.0:
+		return 12
+	case rttMs >= 12.0:
+		return 15
+	case rttMs <= 0:
+		return 25
+	default:
+		return 0 // LAN (<12ms): uncapped
+	}
+}
+
+func normalizeSupportedFPS(fps int) int {
+	switch {
+	case fps <= 30:
+		return 30
+	case fps <= 60:
+		return 60
+	case fps <= 90:
+		return 90
+	default:
+		return 120
+	}
+}
+
+func (s *RelaySession) emitControl(payload map[string]any) {
+	if s.callbacks.OnControl == nil {
+		return
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	s.callbacks.OnControl(string(raw))
+}
+
+func (s *RelaySession) triggerImmediateProbe() {
+	select {
+	case s.probeTrigger <- struct{}{}:
+	default:
+	}
+}
+
+// OnPhysicalInterfaceSwitched reacts immediately when iOS switches physical networks
+// (e.g., Wi-Fi en0 -> Cellular pdp_ip0) during an active session:
+// 1. On switch to Cellular, immediately caps the remote host stream to 6 Mbps / 30 fps
+//    via POST /api/sessions/<id>/stream so uncapped 4K60 LAN traffic never saturates the
+//    DERP TCP connection or starves Tailscale Disco P2P hole-punching messages.
+// 2. Schedules follow-up Disco path probes after magicsock finishes rebinding so 5G Direct
+//    P2P upgrades and bitrate restoration happen as fast as possible.
+func (s *RelaySession) OnPhysicalInterfaceSwitched(ifName string) {
+	s.mu.Lock()
+	active := s.sessionID != "" && s.hostBaseURL != ""
+	s.mu.Unlock()
+	if !active {
+		return
+	}
+
+	isCellular := strings.HasPrefix(ifName, "pdp_ip")
+	s.logf("[session] physical interface switched -> %s during active session (cellular=%v)", ifName, isCellular)
+
+	if isCellular {
+		if err := s.applyRelayThrottle("interface-switch-cellular", 200.0); err != nil {
+			s.logf("[session] cellular pre-throttle warning: %v", err)
+		}
+		s.emitControl(map[string]any{
+			"type":      "path-degraded-to-relay",
+			"reason":    "interface-cellular",
+			"interface": ifName,
+		})
+	}
+
+	// Nudge pathMonitorLoop after magicsock's immediate + settle Rebind/ReSTUN passes
+	// so Disco pings actively punch P2P on the new interface.
+	go func() {
+		for _, d := range []time.Duration{1200 * time.Millisecond, 2000 * time.Millisecond, 2500 * time.Millisecond} {
+			time.Sleep(d)
+			s.mu.Lock()
+			stillActive := s.sessionID != ""
+			s.mu.Unlock()
+			if !stillActive {
+				return
+			}
+			s.triggerImmediateProbe()
+		}
+	}()
+}
+
+// applyRelayThrottle dynamically lowers the active host stream based on DERP RTT
+// (2 Mbps for overseas >=200ms DERP, 4-5 Mbps for regional DERP, always 30 fps and
+// respecting any stricter user limit) without tearing down the WebRTC session.
+func (s *RelaySession) applyRelayThrottle(reason string, rttMs float64) error {
+	s.mu.Lock()
+	baseURL := s.hostBaseURL
+	sid := s.sessionID
+	userCap := s.userMaxBitrateMbps
+	userFPS := s.userFPS
+	alreadyAppliedCap := s.appliedBitrateMbps
+	alreadyAppliedFPS := s.appliedFPS
+	s.mu.Unlock()
+
+	if baseURL == "" || sid == "" {
+		return nil
+	}
+
+	targetCap := relayTargetBitrateMbps(rttMs)
+	if userCap > 0 && userCap < targetCap {
+		targetCap = userCap
+	}
+	targetFPS := 30
+	if userFPS > 0 && userFPS < targetFPS {
+		targetFPS = normalizeSupportedFPS(userFPS)
+	}
+
+	if alreadyAppliedCap == targetCap && alreadyAppliedFPS == targetFPS {
+		s.mu.Lock()
+		s.throttledForRelay = true
+		s.mu.Unlock()
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := s.postStreamUpdate(ctx, baseURL, sid, targetCap, targetFPS); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	if s.sessionID == sid {
+		s.throttledForRelay = true
+		s.appliedBitrateMbps = targetCap
+		s.appliedFPS = targetFPS
+	}
+	s.mu.Unlock()
+
+	s.logf("[session] live stream throttled (%s, rtt=%.0fms) -> cap=%dMbps fps=%d", reason, rttMs, targetCap, targetFPS)
+	return nil
+}
+
+// restoreDirectStreamProfile lifts relay throttling live via POST /api/sessions/<id>/stream
+// once Direct P2P is established (20 Mbps cap for WAN/5G Direct >=12ms, uncapped for LAN).
+func (s *RelaySession) restoreDirectStreamProfile(rttMs float64, reason string) (int, error) {
+	s.mu.Lock()
+	baseURL := s.hostBaseURL
+	sid := s.sessionID
+	userCap := s.userMaxBitrateMbps
+	userFPS := s.userFPS
+	alreadyAppliedCap := s.appliedBitrateMbps
+	alreadyAppliedFPS := s.appliedFPS
+	s.mu.Unlock()
+
+	if baseURL == "" || sid == "" {
+		return 0, nil
+	}
+
+	targetCap := userCap // 0 means uncapped (null in JSON)
+	onCellular := s.node != nil && s.node.IsOnCellular()
+	autoDirectCap := directTargetBitrateMbps(rttMs, onCellular)
+	if autoDirectCap > 0 && (targetCap == 0 || targetCap > autoDirectCap) {
+		targetCap = autoDirectCap
+	}
+	targetFPS := normalizeSupportedFPS(userFPS)
+	if targetFPS <= 0 {
+		targetFPS = 60
+	}
+
+	if alreadyAppliedCap == targetCap && alreadyAppliedFPS == targetFPS {
+		s.mu.Lock()
+		s.throttledForRelay = false
+		s.mu.Unlock()
+		return targetCap, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := s.postStreamUpdate(ctx, baseURL, sid, targetCap, targetFPS); err != nil {
+		return 0, err
+	}
+
+	s.mu.Lock()
+	if s.sessionID == sid {
+		s.throttledForRelay = false
+		s.appliedBitrateMbps = targetCap
+		s.appliedFPS = targetFPS
+	}
+	s.mu.Unlock()
+
+	s.logf("[session] live stream restored (%s, rtt=%.0fms) -> cap=%dMbps fps=%d", reason, rttMs, targetCap, targetFPS)
+	return targetCap, nil
+}
+
+func (s *RelaySession) postStreamUpdate(ctx context.Context, baseURL, sessionID string, maxBitrateMbps int, fps int) error {
+	s.mu.Lock()
+	client := s.httpClientOverride
+	s.mu.Unlock()
+	if client == nil {
+		var err error
+		client, err = s.node.HTTPClient(false)
+		if err != nil {
+			return err
+		}
+	}
+
+	body := map[string]any{
+		"updateBitrate": true,
+		"fps":           normalizeSupportedFPS(fps),
+	}
+	if maxBitrateMbps > 0 {
+		body["maxBitrateMbps"] = maxBitrateMbps
+	} else {
+		body["maxBitrateMbps"] = nil
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/sessions/"+sessionID+"/stream", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", baseURL)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("POST /stream HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+func (s *RelaySession) pathMonitorLoop(ctx context.Context, baseURL string) {
+	s.pathMu.Lock()
+	sawRelay := s.lastPath != nil && !s.lastPath.Direct && strings.HasPrefix(s.lastPath.NetworkPath, "relay:")
+	s.pathMu.Unlock()
+
+	probe := func() bool {
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		info, err := s.node.ProbePeerPath(probeCtx, baseURL)
+		cancel()
+		if err != nil || info == nil {
+			return sawRelay
+		}
+		s.pathMu.Lock()
+		s.lastPath = info
+		if info.RTTMs > 0 {
+			now := time.Now()
+			s.rttHistory = append(s.rttHistory, rttSample{at: now, rttMs: info.RTTMs})
+			cutoff := now.Add(-30 * time.Second)
+			keep := 0
+			for keep < len(s.rttHistory) && s.rttHistory[keep].at.Before(cutoff) {
+				keep++
+			}
+			if keep > 0 {
+				s.rttHistory = append([]rttSample(nil), s.rttHistory[keep:]...)
+			}
+		}
+		s.pathMu.Unlock()
+
+		isRelay := !info.Direct && strings.HasPrefix(info.NetworkPath, "relay:")
+		if isRelay {
+			justDegraded := !sawRelay
+			sawRelay = true
+			if err := s.applyRelayThrottle("path-degraded-to-relay", info.RTTMs); err != nil {
+				s.logf("[session] relay throttle failed: %v", err)
+			}
+			var shouldDowngradeRes bool
+			s.mu.Lock()
+			if s.relaySince.IsZero() {
+				s.relaySince = time.Now()
+			}
+			// If a 4K Direct session falls back to DERP Relay and cannot punch P2P within 6s
+			// (e.g. Double Symmetric NAT), ask Swift to fast-reconnect at relay resolution (720p/1080p)
+			// so overseas DERP stays smooth instead of dropping 4K keyframes into 1fps / 3s jitter.
+			if s.autoResolution && !s.startedAtRelayRes && !s.sentSustainedRelay && time.Since(s.relaySince) >= 6*time.Second {
+				s.sentSustainedRelay = true
+				shouldDowngradeRes = true
+			}
+			s.mu.Unlock()
+
+			if justDegraded {
+				s.logf("[session] path degraded -> %s (%.0fms); throttled stream to protect DERP + Disco", info.NetworkPath, info.RTTMs)
+				s.emitControl(map[string]any{
+					"type":        "path-degraded-to-relay",
+					"networkPath": info.NetworkPath,
+					"rttMs":       info.RTTMs,
+				})
+			}
+			if shouldDowngradeRes {
+				s.logf("[session] sustained relay >6s on 4K session (%s, %.0fms); requesting resolution downgrade", info.NetworkPath, info.RTTMs)
+				s.emitControl(map[string]any{
+					"type":        "path-sustained-relay",
+					"networkPath": info.NetworkPath,
+					"rttMs":       info.RTTMs,
+				})
+			}
+			return true
+		}
+
+		if info.Direct {
+			s.mu.Lock()
+			s.relaySince = time.Time{}
+			s.sentSustainedRelay = false
+			wasThrottled := s.throttledForRelay
+			startedRelayRes := s.startedAtRelayRes
+			s.mu.Unlock()
+
+			if sawRelay || wasThrottled {
+				sawRelay = false
+				if startedRelayRes {
+					s.logf("[session] path upgraded relay -> Direct P2P (%s, %.0fms); notifying UI for resolution upgrade", info.Endpoint, info.RTTMs)
+					s.emitControl(map[string]any{
+						"type":     "path-upgraded-to-direct",
+						"endpoint": info.Endpoint,
+						"rttMs":    info.RTTMs,
+					})
+				} else {
+					restoredCap, err := s.restoreDirectStreamProfile(info.RTTMs, "path-restored-direct")
+					if err != nil {
+						s.logf("[session] live restore after P2P upgrade failed: %v", err)
+					}
+					s.emitControl(map[string]any{
+						"type":        "path-restored-direct",
+						"endpoint":    info.Endpoint,
+						"rttMs":       info.RTTMs,
+						"bitrateMbps": restoredCap,
+					})
+				}
+			}
+		}
+		return false
+	}
+
+	onRelay := sawRelay
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(400 * time.Millisecond):
+		onRelay = probe()
+	}
+
+	for {
+		interval := 3 * time.Second
+		if onRelay {
+			// Faster Disco ping cadence while on DERP relay to accelerate 5G P2P hole-punching.
+			interval = 2 * time.Second
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-s.probeTrigger:
+			timer.Stop()
+			onRelay = probe()
+		case <-timer.C:
+			onRelay = probe()
+		}
+	}
+}
+
+func (s *RelaySession) Stats() RelayStats {
+	s.mu.Lock()
+	relay := s.relay
+	sid := s.sessionID
+	s.mu.Unlock()
+
+	out := RelayStats{
+		Active:    relay != nil,
+		SessionID: sid,
+	}
+	if relay != nil {
+		out.Counters = relay.Counters()
+	}
+
+	s.pathMu.Lock()
+	lp := s.lastPath
+	var peak float64
+	cutoff := time.Now().Add(-30 * time.Second)
+	for _, sample := range s.rttHistory {
+		if !sample.at.Before(cutoff) && sample.rttMs > peak {
+			peak = sample.rttMs
+		}
+	}
+	s.pathMu.Unlock()
+
+	if lp != nil {
+		out.Direct = lp.Direct
+		out.NetworkPath = lp.NetworkPath
+		out.Endpoint = lp.Endpoint
+		out.RTTMs = lp.RTTMs
+		if peak == 0 {
+			peak = lp.RTTMs
+		}
+		out.PeakRTTMs = peak
+	}
+	return out
+}
+
+func (s *RelaySession) Close() {
+	s.mu.Lock()
+	cancel := s.cancel
+	relay := s.relay
+	baseURL := s.hostBaseURL
+	sid := s.sessionID
+	s.cancel = nil
+	s.relay = nil
+	s.hostBaseURL = ""
+	s.sessionID = ""
+	s.throttledForRelay = false
+	s.startedAtRelayRes = false
+	s.autoResolution = false
+	s.relaySince = time.Time{}
+	s.sentSustainedRelay = false
+	s.appliedBitrateMbps = -1
+	s.appliedFPS = 0
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if relay != nil {
+		relay.Close()
+	}
+	if baseURL != "" && sid != "" {
+		// Best-effort DELETE /api/sessions/<id> so remote host stops capture immediately.
+		go func(u, id string) {
+			client, err := s.node.HTTPClient(false)
+			if err != nil {
+				return
+			}
+			ctx, c := context.WithTimeout(context.Background(), 3*time.Second)
+			defer c()
+			req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u+"/api/sessions/"+id, nil)
+			if err != nil {
+				return
+			}
+			req.Header.Set("Origin", u)
+			if resp, err := client.Do(req); err == nil {
+				resp.Body.Close()
+			}
+		}(baseURL, sid)
+	}
+}

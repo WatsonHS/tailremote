@@ -1,0 +1,177 @@
+package bridge
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+)
+
+func TestRelaySessionDynamicThrottleAndDirectRestore(t *testing.T) {
+	type streamCall struct {
+		Path   string
+		Origin string
+		Body   map[string]any
+	}
+	var mu sync.Mutex
+	var calls []streamCall
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		calls = append(calls, streamCall{
+			Path:   r.URL.Path,
+			Origin: r.Header.Get("Origin"),
+			Body:   body,
+		})
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	var controlEvents []map[string]any
+	var ctrlMu sync.Mutex
+	node := NewNode(NodeCallbacks{})
+	rs := NewRelaySession(node, RelayCallbacks{
+		OnControl: func(rawJSON string) {
+			var obj map[string]any
+			if json.Unmarshal([]byte(rawJSON), &obj) == nil {
+				ctrlMu.Lock()
+				controlEvents = append(controlEvents, obj)
+				ctrlMu.Unlock()
+			}
+		},
+	})
+
+	// Simulate an active 4K60 uncapped LAN session.
+	rs.mu.Lock()
+	rs.hostBaseURL = srv.URL
+	rs.sessionID = "sess-42"
+	rs.userMaxBitrateMbps = 0 // uncapped Auto
+	rs.userFPS = 60
+	rs.appliedBitrateMbps = 0
+	rs.appliedFPS = 60
+	rs.httpClientOverride = srv.Client()
+	rs.mu.Unlock()
+
+	// 1) Switch to Cellular pdp_ip0 -> must immediately pre-throttle conservatively to 2 Mbps / 30 fps.
+	rs.OnPhysicalInterfaceSwitched("pdp_ip0")
+
+	mu.Lock()
+	if len(calls) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 stream update on cellular switch, got %d", len(calls))
+	}
+	c0 := calls[0]
+	mu.Unlock()
+
+	if c0.Path != "/api/sessions/sess-42/stream" {
+		t.Fatalf("unexpected stream path: %s", c0.Path)
+	}
+	if c0.Origin != srv.URL {
+		t.Fatalf("expected Origin=%s, got %s", srv.URL, c0.Origin)
+	}
+	if c0.Body["updateBitrate"] != true || c0.Body["maxBitrateMbps"] != float64(2) || c0.Body["fps"] != float64(30) {
+		t.Fatalf("unexpected cellular throttle body: %#v", c0.Body)
+	}
+
+	ctrlMu.Lock()
+	if len(controlEvents) != 1 || controlEvents[0]["type"] != "path-degraded-to-relay" {
+		ctrlMu.Unlock()
+		t.Fatalf("expected path-degraded-to-relay control event, got %#v", controlEvents)
+	}
+	ctrlMu.Unlock()
+
+	// 2) Duplicate high-RTT relay throttle should be a no-op (no HTTP spam).
+	if err := rs.applyRelayThrottle("duplicate", 350.0); err != nil {
+		t.Fatalf("duplicate applyRelayThrottle: %v", err)
+	}
+	mu.Lock()
+	if len(calls) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected duplicate throttle to be deduplicated, got %d calls", len(calls))
+	}
+	mu.Unlock()
+
+	// 2b) Low-RTT regional DERP (50ms) lifts relay cap to 5 Mbps / 30 fps.
+	if err := rs.applyRelayThrottle("regional-derp", 50.0); err != nil {
+		t.Fatalf("regional applyRelayThrottle: %v", err)
+	}
+	mu.Lock()
+	cRegional := calls[len(calls)-1]
+	mu.Unlock()
+	if cRegional.Body["maxBitrateMbps"] != float64(5) || cRegional.Body["fps"] != float64(30) {
+		t.Fatalf("expected regional DERP cap=5 fps=30, got %#v", cRegional.Body)
+	}
+
+	// 3) Upgrade to 5G Cellular Direct P2P (35ms RTT, pdp_ip0) -> restore to 8 Mbps / 60 fps.
+	SetDefaultInterface("pdp_ip0")
+	capCell, err := rs.restoreDirectStreamProfile(35.0, "5g-direct")
+	if err != nil {
+		t.Fatalf("restoreDirectStreamProfile(5G): %v", err)
+	}
+	if capCell != 8 {
+		t.Fatalf("expected 5G cellular direct cap=8, got %d", capCell)
+	}
+	mu.Lock()
+	c1 := calls[len(calls)-1]
+	mu.Unlock()
+	if c1.Body["updateBitrate"] != true || c1.Body["maxBitrateMbps"] != float64(8) || c1.Body["fps"] != float64(60) {
+		t.Fatalf("unexpected 5G restore body: %#v", c1.Body)
+	}
+
+	// 3b) Wi-Fi WAN Direct P2P (18ms RTT, en0) -> restore to 15 Mbps / 60 fps.
+	SetDefaultInterface("en0")
+	capWAN, err := rs.restoreDirectStreamProfile(18.0, "wifi-wan-direct")
+	if err != nil {
+		t.Fatalf("restoreDirectStreamProfile(WiFi WAN): %v", err)
+	}
+	if capWAN != 15 {
+		t.Fatalf("expected Wi-Fi WAN direct cap=15, got %d", capWAN)
+	}
+
+	// 4) Return to Wi-Fi LAN Direct P2P (3ms RTT, en0) -> lift cap (null) and keep 60 fps.
+	capLAN, err := rs.restoreDirectStreamProfile(3.0, "lan-direct")
+	if err != nil {
+		t.Fatalf("restoreDirectStreamProfile(LAN): %v", err)
+	}
+	if capLAN != 0 {
+		t.Fatalf("expected LAN direct cap=0 (uncapped), got %d", capLAN)
+	}
+	mu.Lock()
+	c2 := calls[len(calls)-1]
+	mu.Unlock()
+	if c2.Body["updateBitrate"] != true || c2.Body["maxBitrateMbps"] != nil || c2.Body["fps"] != float64(60) {
+		t.Fatalf("unexpected LAN restore body: %#v", c2.Body)
+	}
+
+	// 5) Data Saver (user cap = 3 Mbps) must NEVER exceed 3 Mbps on regional relay OR direct restore.
+	rs.mu.Lock()
+	rs.userMaxBitrateMbps = 3
+	rs.appliedBitrateMbps = 3
+	rs.appliedFPS = 60
+	rs.mu.Unlock()
+
+	if err := rs.applyRelayThrottle("datasaver-relay", 50.0); err != nil {
+		t.Fatalf("datasaver applyRelayThrottle: %v", err)
+	}
+	mu.Lock()
+	c3 := calls[len(calls)-1]
+	mu.Unlock()
+	if c3.Body["maxBitrateMbps"] != float64(3) || c3.Body["fps"] != float64(30) {
+		t.Fatalf("expected data-saver relay cap=3 fps=30, got %#v", c3.Body)
+	}
+
+	capDS, err := rs.restoreDirectStreamProfile(30.0, "datasaver-direct")
+	if err != nil {
+		t.Fatalf("datasaver restoreDirectStreamProfile: %v", err)
+	}
+	if capDS != 3 {
+		t.Fatalf("expected data-saver direct cap=3, got %d", capDS)
+	}
+}
