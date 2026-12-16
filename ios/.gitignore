@@ -1,0 +1,8 @@
+.DS_Store
+.build/
+DerivedData/
+*.xcarchive
+*.ipa
+app/TailRemoteIOS.xcodeproj/xcuserdata/
+app/TailRemoteIOS.xcodeproj/project.xcworkspace/xcuserdata/
+Frameworks/TailBridge.xcframework/

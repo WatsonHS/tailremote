@@ -1,0 +1,281 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// TailRemote iOS overlay for tailscale.com/net/netns/netns_darwin.go:
+// In a pure userspace tsnet iOS app (no OS utun created by Tailscale), binding TCP sockets
+// to en0 breaks coexistence with iOS Fake-IP proxy apps (198.18.x.x). However, binding ONLY
+// UDP sockets (magicsock WireGuard + Disco + netcheck STUN) to the active physical interface
+// (en0 on Wi-Fi, pdp_ip0 on Cellular) bypasses the proxy's utun automatically so STUN sees
+// the real local ISP NAT and achieves Direct P2P without requiring manual proxy rules.
+
+//go:build darwin
+
+package netns
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"strings"
+	"syscall"
+
+	"golang.org/x/net/route"
+	"golang.org/x/sys/unix"
+	"tailscale.com/envknob"
+	"tailscale.com/net/netmon"
+	"tailscale.com/net/tsaddr"
+	"tailscale.com/types/logger"
+	"tailscale.com/version"
+)
+
+func control(logf logger.Logf, netMon *netmon.Monitor) func(network, address string, c syscall.RawConn) error {
+	return func(network, address string, c syscall.RawConn) error {
+		return controlLogf(logf, netMon, network, address, c)
+	}
+}
+
+var bindToInterfaceByRouteEnv = envknob.RegisterBool("TS_BIND_TO_INTERFACE_BY_ROUTE")
+
+var errInterfaceStateInvalid = errors.New("interface state invalid")
+
+// controlLogf binds ONLY UDP sockets (magicsock / STUN / portmapper) to the active
+// physical interface (en0 on Wi-Fi, pdp_ip0 on Cellular). All TCP sockets remain unbound
+// so controlplane.tailscale.com and DERP HTTPS work seamlessly alongside Fake-IP proxy apps.
+func controlLogf(logf logger.Logf, netMon *netmon.Monitor, network, address string, c syscall.RawConn) error {
+	if disableBindConnToInterface.Load() || (version.IsMacGUIVariant() && disableBindConnToInterfaceAppleExt.Load()) {
+		return nil
+	}
+
+	if isLocalhost(address) {
+		return nil
+	}
+
+	if !strings.HasPrefix(network, "udp") {
+		return nil
+	}
+
+	idx, err := getInterfaceIndex(logf, netMon, address)
+	if err != nil {
+		return nil
+	}
+
+	return bindConnToInterface(c, network, address, idx, logf)
+}
+
+func getInterfaceIndex(logf logger.Logf, netMon *netmon.Monitor, address string) (int, error) {
+	defaultIdx := func() (int, error) {
+		// Always prefer the explicit physical interface reported by Swift NWPathMonitor
+		// (en0 when Wi-Fi is connected, pdp_ip0 when on Cellular).
+		if osIf, osIferr := netmon.OSDefaultRoute(); osIferr == nil && osIf.InterfaceIndex > 0 && !strings.HasPrefix(osIf.InterfaceName, "utun") {
+			return osIf.InterfaceIndex, nil
+		}
+
+		if netMon == nil {
+			idx, err := netmon.DefaultRouteInterfaceIndex()
+			if err != nil {
+				if !errors.Is(err, netmon.ErrNoGatewayIndexFound) {
+					logf("[unexpected] netns: DefaultRouteInterfaceIndex: %v", err)
+				}
+				return -1, err
+			}
+			if iface, err := net.InterfaceByIndex(idx); err == nil && strings.HasPrefix(iface.Name, "utun") {
+				return -1, errInterfaceStateInvalid
+			}
+			return idx, nil
+		}
+
+		state := netMon.InterfaceState()
+		if state == nil {
+			return -1, errInterfaceStateInvalid
+		}
+
+		cachedIdx, ok := state.Interface[state.DefaultRouteInterface]
+		if !ok || strings.HasPrefix(cachedIdx.Name, "utun") {
+			return -1, errInterfaceStateInvalid
+		}
+
+		if tsif, err2 := tailscaleInterface(); tsif != nil && err2 == nil {
+			if tsif.Index == cachedIdx.Index {
+				return -1, errInterfaceStateInvalid
+			}
+		}
+
+		return cachedIdx.Index, nil
+	}
+
+	useRoute := bindToInterfaceByRoute.Load() || bindToInterfaceByRouteEnv()
+	if !useRoute {
+		return defaultIdx()
+	}
+
+	addr, err := parseAddress(address)
+	if err != nil {
+		if err != errUnspecifiedHost {
+			logf("[unexpected] netns: error parsing address %q: %v", address, err)
+		}
+		return defaultIdx()
+	}
+
+	idx, err := interfaceIndexFor(addr, true /* canRecurse */)
+	if err != nil {
+		logf("netns: error getting interface index for %q: %v", address, err)
+		return defaultIdx()
+	}
+
+	if iface, err2 := net.InterfaceByIndex(idx); err2 == nil && strings.HasPrefix(iface.Name, "utun") {
+		return defaultIdx()
+	}
+
+	tsif, err2 := tailscaleInterface()
+	if err2 == nil && tsif != nil && tsif.Index == idx {
+		return defaultIdx()
+	}
+
+	return idx, nil
+}
+
+func tailscaleInterface() (*net.Interface, error) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	for _, iface := range ifs {
+		if !strings.HasPrefix(iface.Name, "utun") {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok {
+				nip, ok := netip.AddrFromSlice(ipnet.IP)
+				if ok && tsaddr.IsTailscaleIP(nip.Unmap()) {
+					return &iface, nil
+				}
+			}
+		}
+	}
+	return nil, nil
+}
+
+func interfaceIndexFor(addr netip.Addr, canRecurse bool) (int, error) {
+	fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, unix.AF_UNSPEC)
+	if err != nil {
+		return 0, fmt.Errorf("creating AF_ROUTE socket: %w", err)
+	}
+	defer unix.Close(fd)
+
+	var routeAddr route.Addr
+	if addr.Is4() {
+		routeAddr = &route.Inet4Addr{IP: addr.As4()}
+	} else {
+		routeAddr = &route.Inet6Addr{IP: addr.As16()}
+	}
+
+	rm := route.RouteMessage{
+		Version: 0x5,
+		Type:    unix.RTM_GET,
+		Flags:   unix.RTF_UP,
+		ID:      uintptr(os.Getpid()),
+		Seq:     1,
+		Addrs: []route.Addr{
+			unix.RTAX_DST: routeAddr,
+		},
+	}
+	b, err := rm.Marshal()
+	if err != nil {
+		return 0, fmt.Errorf("marshaling RouteMessage: %w", err)
+	}
+	_, err = unix.Write(fd, b)
+	if err != nil {
+		return 0, fmt.Errorf("writing message: %w", err)
+	}
+
+	var buf [2048]byte
+	n, err := unix.Read(fd, buf[:])
+	if err != nil {
+		return 0, fmt.Errorf("reading message: %w", err)
+	}
+	msgs, err := route.ParseRIB(route.RIBTypeRoute, buf[:n])
+	if err != nil {
+		return 0, fmt.Errorf("route.ParseRIB: %w", err)
+	}
+	if len(msgs) == 0 {
+		return 0, fmt.Errorf("no messages")
+	}
+
+	for _, msg := range msgs {
+		rm, ok := msg.(*route.RouteMessage)
+		if !ok {
+			continue
+		}
+		if rm.Version < 3 || rm.Version > 5 || rm.Type != unix.RTM_GET {
+			continue
+		}
+		if len(rm.Addrs) < unix.RTAX_GATEWAY {
+			continue
+		}
+
+		switch addr := rm.Addrs[unix.RTAX_GATEWAY].(type) {
+		case *route.LinkAddr:
+			return addr.Index, nil
+		case *route.Inet4Addr:
+			if canRecurse {
+				return interfaceIndexFor(netip.AddrFrom4(addr.IP), false)
+			}
+		case *route.Inet6Addr:
+			if canRecurse {
+				return interfaceIndexFor(netip.AddrFrom16(addr.IP), false)
+			}
+		default:
+			continue
+		}
+	}
+
+	return 0, fmt.Errorf("no valid address found")
+}
+
+// SetListenConfigInterfaceIndex sets lc.Control such that sockets are bound
+// to the provided interface index.
+func SetListenConfigInterfaceIndex(lc *net.ListenConfig, ifIndex int) error {
+	if lc == nil {
+		return errors.New("nil ListenConfig")
+	}
+	if lc.Control != nil {
+		return errors.New("ListenConfig.Control already set")
+	}
+	lc.Control = func(network, address string, c syscall.RawConn) error {
+		return bindConnToInterface(c, network, address, ifIndex, log.Printf)
+	}
+	return nil
+}
+
+func bindConnToInterface(c syscall.RawConn, network, address string, ifIndex int, logf logger.Logf) error {
+	v6 := strings.Contains(address, "]:") || strings.HasSuffix(network, "6")
+	proto := unix.IPPROTO_IP
+	opt := unix.IP_BOUND_IF
+	if v6 {
+		proto = unix.IPPROTO_IPV6
+		opt = unix.IPV6_BOUND_IF
+	}
+
+	var sockErr error
+	err := c.Control(func(fd uintptr) {
+		sockErr = unix.SetsockoptInt(int(fd), proto, opt, ifIndex)
+	})
+	if sockErr != nil {
+		// Never fail magicsock socket startup if binding a particular family (e.g. IPv6 on IPv4-only Wi-Fi)
+		// is rejected; fall back cleanly to an unbound socket.
+		log.Printf("netns_udp_direct: bind(%q, %q) v6=%v ifIndex=%d failed (%v), continuing unbound", network, address, v6, ifIndex, sockErr)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("RawConn.Control on %T: %w", c, err)
+	}
+	log.Printf("netns_udp_direct: bound %s (%s) v6=%v to physical ifIndex=%d", network, address, v6, ifIndex)
+	return nil
+}
