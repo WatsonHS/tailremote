@@ -327,6 +327,16 @@ func tb_relay_negotiate_offer_json(reqJSON *C.char) *C.char {
 	return jsonEnvelope(resp, err)
 }
 
+//export tb_relay_renegotiate_offer_json
+func tb_relay_renegotiate_offer_json(offerSDP *C.char) *C.char {
+	relay := getRelay()
+	if relay == nil {
+		return jsonEnvelope(nil, context.Canceled)
+	}
+	answerSDP, err := relay.RenegotiateOffer(C.GoString(offerSDP))
+	return jsonEnvelope(answerSDP, err)
+}
+
 //export tb_relay_close_session
 func tb_relay_close_session() {
 	if relay := getRelay(); relay != nil {

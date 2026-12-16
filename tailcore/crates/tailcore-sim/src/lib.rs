@@ -153,6 +153,7 @@ pub fn run_5g_chaos_benchmark() -> ChaosBenchmarkReport {
                 timestamp: frame * 3000,
                 payload_type: 96,
                 marker: i + 1 == k,
+                has_extension: false,
                 payload: p.as_slice(),
             })
             .collect();
@@ -195,6 +196,7 @@ pub fn run_5g_chaos_benchmark() -> ChaosBenchmarkReport {
                     timestamp: *ts,
                     payload_type: *pt,
                     marker: *m,
+                    has_extension: false,
                     payload: b.as_slice(),
                 })
                 .collect();
@@ -224,6 +226,7 @@ pub fn run_5g_chaos_benchmark() -> ChaosBenchmarkReport {
                     timestamp: *ts,
                     payload_type: *pt,
                     marker: *m,
+                    has_extension: false,
                     payload: b.as_slice(),
                 })
                 .collect();

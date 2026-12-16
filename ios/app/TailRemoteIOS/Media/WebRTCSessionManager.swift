@@ -50,6 +50,7 @@ final class WebRTCSessionManager: NSObject, RTCPeerConnectionDelegate, RTCDataCh
 
     private var gatheringComplete = false
     private var gatherWaiters: [CheckedContinuation<Void, Never>] = []
+    private var isRestartingICE = false
     private var statsTask: Task<Void, Never>?
 
     // Rolling deltas for 1-second FPS / bitrate computation from RTCStatisticsReport
@@ -172,6 +173,7 @@ final class WebRTCSessionManager: NSObject, RTCPeerConnectionDelegate, RTCDataCh
             self.audioMuted = !audioEnabled
             self.videoReadySent = false
             self.gatheringComplete = false
+            self.isRestartingICE = false
             self.prevBytesReceived = 0
             self.prevFramesDecoded = 0
             self.prevRenderedFrames = 0
@@ -246,6 +248,7 @@ final class WebRTCSessionManager: NSObject, RTCPeerConnectionDelegate, RTCDataCh
             negotiatedCodec = ""
             videoReadySent = false
             gatheringComplete = true
+            isRestartingICE = false
             gatherWaiters.removeAll()
             statsTask = nil
             return (p, inDC, mDC, tr, w, st)
@@ -271,6 +274,53 @@ final class WebRTCSessionManager: NSObject, RTCPeerConnectionDelegate, RTCDataCh
             Self.sharedAudioDevice.recoverFromBackground()
         }
         requestKeyframe()
+    }
+
+    /// Triggers an in-place WebRTC ICE restart without tearing down the session or video renderer.
+    func restartICE(
+        renegotiateOffer: @escaping (_ localOfferSDP: String) async throws -> String
+    ) async throws {
+        let activePC: RTCPeerConnection? = lock.withLock {
+            guard !isRestartingICE, let pc = peer else { return nil }
+            isRestartingICE = true
+            gatheringComplete = false
+            return pc
+        }
+        guard let pc = activePC else { return }
+        defer {
+            lock.withLock {
+                if self.peer === pc {
+                    self.isRestartingICE = false
+                }
+            }
+        }
+
+        let constraints = RTCMediaConstraints(
+            mandatoryConstraints: ["IceRestart": "true"],
+            optionalConstraints: nil
+        )
+        let offer = try await pc.offer(for: constraints)
+        try await pc.setLocalDescription(offer)
+        await waitForICEGathering(peer: pc, timeoutSeconds: 1.2, ignoreAlreadyComplete: true)
+
+        guard let localSDP = pc.localDescription?.sdp, !localSDP.isEmpty else {
+            throw NSError(domain: "WebRTCSessionManager", code: 6, userInfo: [
+                NSLocalizedDescriptionKey: "Missing local ICE restart offer SDP"
+            ])
+        }
+
+        let answerSDP = try await renegotiateOffer(localSDP)
+        let stillCurrent = lock.withLock { self.peer === pc }
+        guard stillCurrent else { return }
+
+        try await pc.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: answerSDP))
+        lock.withLock {
+            if self.peer === pc {
+                self.consecutiveStallTicks = 0
+            }
+        }
+        requestKeyframe()
+        onLog?("[webrtc] mid-session ICE restart completed without session teardown")
     }
 
     // MARK: - Low-Latency Input & Control Forwarding (Zero CGO)
@@ -373,8 +423,12 @@ final class WebRTCSessionManager: NSObject, RTCPeerConnectionDelegate, RTCDataCh
         for w in waiters { w.resume() }
     }
 
-    private func waitForICEGathering(peer: RTCPeerConnection, timeoutSeconds: Double) async {
-        if lock.withLock({ gatheringComplete }) || peer.iceGatheringState == .complete {
+    private func waitForICEGathering(
+        peer: RTCPeerConnection,
+        timeoutSeconds: Double,
+        ignoreAlreadyComplete: Bool = false
+    ) async {
+        if lock.withLock({ gatheringComplete }) || (!ignoreAlreadyComplete && peer.iceGatheringState == .complete) {
             return
         }
         await withTaskGroup(of: Void.self) { group in

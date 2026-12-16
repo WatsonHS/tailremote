@@ -15,6 +15,14 @@ pub struct SdpMediaSummary {
     pub video_has_flexfec: bool,
     pub video_has_ulpfec: bool,
     pub video_has_red: bool,
+    pub video_red_pt: Option<u8>,
+    pub video_red_rtx_pt: Option<u8>,
+    pub video_ulpfec_pt: Option<u8>,
+    pub video_has_rtx: bool,
+    pub video_extmap_ast_id: Option<u8>,
+    pub video_extmap_tcc_id: Option<u8>,
+    pub video_extmap_mid_id: Option<u8>,
+    pub video_extmap_needs_two_byte: bool,
 
     pub audio_mid: Option<String>,
     pub audio_pt: Option<u8>,
@@ -99,10 +107,33 @@ pub fn inspect_sdp(sdp: &str) -> SdpMediaSummary {
                                 summary.video_has_flexfec = true;
                             } else if name == "ulpfec" {
                                 summary.video_has_ulpfec = true;
+                                if summary.video_ulpfec_pt.is_none() {
+                                    summary.video_ulpfec_pt = Some(pt);
+                                }
                             } else if name == "red" {
                                 summary.video_has_red = true;
+                                if summary.video_red_pt.is_none() {
+                                    summary.video_red_pt = Some(pt);
+                                }
                             }
                             video_rtpmap.insert(pt, name);
+                        }
+                    }
+                } else if let Some(extmap) = line.strip_prefix("a=extmap:") {
+                    if let Some((id_part, uri_part)) = extmap.split_once(' ') {
+                        let id_str = id_part.split('/').next().unwrap_or(id_part);
+                        if let Ok(id) = id_str.trim().parse::<u8>() {
+                            let uri = uri_part.trim();
+                            if id > 14 || uri.contains("color-space") {
+                                summary.video_extmap_needs_two_byte = true;
+                            }
+                            if uri.contains("abs-send-time") {
+                                summary.video_extmap_ast_id = Some(id);
+                            } else if uri.contains("transport-wide-cc-extensions-01") {
+                                summary.video_extmap_tcc_id = Some(id);
+                            } else if uri.ends_with("sdes:mid") {
+                                summary.video_extmap_mid_id = Some(id);
+                            }
                         }
                     }
                 } else if let Some(fmtp) = line.strip_prefix("a=fmtp:") {
@@ -164,6 +195,22 @@ pub fn inspect_sdp(sdp: &str) -> SdpMediaSummary {
                 }
             }
         }
+        summary.video_has_rtx = video_rtpmap.values().any(|n| n == "rtx");
+        if let Some(red_pt) = summary.video_red_pt {
+            for (&pt, name) in &video_rtpmap {
+                if name == "rtx" {
+                    if let Some(fmtp) = video_fmtp.get(&pt) {
+                        if extract_fmtp_param(fmtp, "apt")
+                            .and_then(|v| v.parse::<u8>().ok())
+                            == Some(red_pt)
+                        {
+                            summary.video_red_rtx_pt = Some(pt);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if !audio_disabled && !audio_inactive && summary.audio_mid.is_some() {
@@ -194,6 +241,145 @@ pub fn extract_fmtp_param(fmtp: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Rewrite video `a=rtpmap:<red_pt> red/90000` to `H266/90000` in an internal offer copy so
+/// str0m negotiates RED (and its `apt=<red_pt>` RTX PT) on the video StreamTx in RTP mode.
+pub fn prepare_offer_for_video_red(offer_sdp: &str, red_pt: u8) -> String {
+    let target_prefix = format!("a=rtpmap:{red_pt} ");
+    let mut in_video = false;
+    let mut out = String::with_capacity(offer_sdp.len() + 32);
+    for raw_line in offer_sdp.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with("m=") {
+            in_video = line.starts_with("m=video ");
+        }
+        if in_video && line.starts_with(&target_prefix) {
+            let rest = &line[target_prefix.len()..];
+            if rest.to_ascii_lowercase().starts_with("red/") {
+                out.push_str(&format!("a=rtpmap:{red_pt} H266/90000\r\n"));
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Restore `a=rtpmap:<red_pt> red/90000` and advertise `a=rtpmap:<ulpfec_pt> ulpfec/90000`
+/// in str0m's generated SDP answer for RFC 2198 RED + RFC 5109 ULPFEC video FEC.
+pub fn restore_answer_video_red_ulpfec(answer_sdp: &str, red_pt: u8, ulpfec_pt: u8) -> String {
+    let rtpmap_prefix = format!("a=rtpmap:{red_pt} ");
+    let rtcpfb_prefix = format!("a=rtcp-fb:{red_pt} ");
+    let fmtp_prefix = format!("a=fmtp:{red_pt} ");
+    let red_pt_str = red_pt.to_string();
+    let ulp_pt_str = ulpfec_pt.to_string();
+
+    let mut in_video = false;
+    let mut saw_red_in_video = false;
+    let mut inserted_ulpfec = false;
+    let mut out = String::with_capacity(answer_sdp.len() + 64);
+
+    for raw_line in answer_sdp.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with("m=") {
+            if in_video && saw_red_in_video && !inserted_ulpfec {
+                out.push_str(&format!("a=rtpmap:{ulpfec_pt} ulpfec/90000\r\n"));
+                inserted_ulpfec = true;
+            }
+            in_video = line.starts_with("m=video ");
+            if in_video {
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                let has_red = tokens.iter().skip(3).any(|&t| t == red_pt_str);
+                let has_ulp = tokens.iter().skip(3).any(|&t| t == ulp_pt_str);
+                if has_red {
+                    saw_red_in_video = true;
+                    if !has_ulp {
+                        out.push_str(line);
+                        out.push(' ');
+                        out.push_str(&ulp_pt_str);
+                        out.push_str("\r\n");
+                        continue;
+                    }
+                }
+            }
+        }
+        if in_video {
+            if line.starts_with(&rtpmap_prefix)
+                && line[rtpmap_prefix.len()..].to_ascii_lowercase().starts_with("h266/")
+            {
+                saw_red_in_video = true;
+                out.push_str(&format!("a=rtpmap:{red_pt} red/90000\r\n"));
+                continue;
+            }
+            if line.starts_with(&rtcpfb_prefix) || line.starts_with(&fmtp_prefix) {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+
+    if in_video && saw_red_in_video && !inserted_ulpfec {
+        out.push_str(&format!("a=rtpmap:{ulpfec_pt} ulpfec/90000\r\n"));
+    }
+    out
+}
+
+/// Build the exact RFC 5285 RTP header extension block written by str0m on outgoing video RTP
+/// packets, with mutable extension values (`abs-send-time`, `transport-cc`) zeroed to match
+/// Google libwebrtc `RtpPacket::ZeroMutableExtensions()`, while preserving immutable `sdes:mid`
+/// bytes whenever str0m attaches MID (note: in str0m 0.26.0 with RTX enabled, `remote_acked_ssrc`
+/// stays false so MID is attached on every primary video RTP packet).
+pub fn build_str0m_zeroed_video_ext_header(
+    ast_id: Option<u8>,
+    tcc_id: Option<u8>,
+    mid: Option<(u8, &str)>,
+    two_byte: bool,
+) -> Vec<u8> {
+    let mut entries: Vec<(u8, Vec<u8>)> = Vec::with_capacity(3);
+    if let Some(id) = ast_id {
+        entries.push((id, vec![0u8; 3]));
+    }
+    if let Some(id) = tcc_id {
+        entries.push((id, vec![0u8; 2]));
+    }
+    if let Some((id, mid_str)) = mid {
+        if !mid_str.is_empty() && mid_str.len() <= 16 {
+            entries.push((id, mid_str.as_bytes().to_vec()));
+        }
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    // str0m's ExtensionMap::write_to iterates extension slots in strictly ascending ID order.
+    entries.sort_by_key(|(id, _)| *id);
+
+    let mut body = Vec::with_capacity(16);
+    for (id, bytes) in entries {
+        let len = bytes.len();
+        if two_byte {
+            body.push(id);
+            body.push(len as u8);
+        } else {
+            body.push((id << 4) | ((len as u8) - 1));
+        }
+        body.extend_from_slice(&bytes);
+    }
+    while body.len() % 4 != 0 {
+        body.push(0);
+    }
+    let words = (body.len() / 4) as u16;
+    let mut out = Vec::with_capacity(4 + body.len());
+    if two_byte {
+        out.extend_from_slice(&[0x10, 0x00]);
+    } else {
+        out.extend_from_slice(&[0xBE, 0xDE]);
+    }
+    out.extend_from_slice(&words.to_be_bytes());
+    out.extend_from_slice(&body);
+    out
 }
 
 /// Extract a session/media SDP attribute value like `a=ice-ufrag:` or `a=ice-pwd:`.
@@ -320,5 +506,60 @@ a=rtpmap:111 opus/48000/2\r\n";
 
         let all = filter_host_ips(&ips, false);
         assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn test_video_red_ulpfec_rewrite_and_zeroed_ext_header() {
+        let offer = "\
+v=0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96 97 120 121 122\r\n\
+a=mid:0\r\n\
+a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n\
+a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=rtpmap:97 rtx/90000\r\n\
+a=fmtp:97 apt=96\r\n\
+a=rtpmap:120 red/90000\r\n\
+a=rtpmap:121 rtx/90000\r\n\
+a=fmtp:121 apt=120\r\n\
+a=rtpmap:122 ulpfec/90000\r\n";
+
+        let info = inspect_sdp(offer);
+        assert_eq!(info.video_red_pt, Some(120));
+        assert_eq!(info.video_red_rtx_pt, Some(121));
+        assert_eq!(info.video_ulpfec_pt, Some(122));
+        assert_eq!(info.video_extmap_ast_id, Some(2));
+        assert_eq!(info.video_extmap_tcc_id, Some(3));
+        assert!(!info.video_extmap_needs_two_byte);
+
+        let rewritten = prepare_offer_for_video_red(offer, 120);
+        assert!(rewritten.contains("a=rtpmap:120 H266/90000\r\n"));
+
+        let fake_answer = "\
+v=0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96 97 120 121\r\n\
+a=mid:0\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=rtpmap:97 rtx/90000\r\n\
+a=fmtp:97 apt=96\r\n\
+a=rtpmap:120 H266/90000\r\n\
+a=rtcp-fb:120 nack\r\n\
+a=rtpmap:121 rtx/90000\r\n\
+a=fmtp:121 apt=120\r\n";
+
+        let restored = restore_answer_video_red_ulpfec(fake_answer, 120, 122);
+        assert!(restored.contains("m=video 9 UDP/TLS/RTP/SAVPF 96 97 120 121 122\r\n"));
+        assert!(restored.contains("a=rtpmap:120 red/90000\r\n"));
+        assert!(restored.contains("a=rtpmap:122 ulpfec/90000\r\n"));
+        assert!(!restored.contains("a=rtcp-fb:120"));
+
+        let ext = build_str0m_zeroed_video_ext_header(Some(2), Some(4), Some((9, "0")), false);
+        assert_eq!(
+            ext,
+            vec![
+                0xBE, 0xDE, 0x00, 0x03, 0x22, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x90, b'0',
+                0x00, 0x00, 0x00,
+            ]
+        );
     }
 }

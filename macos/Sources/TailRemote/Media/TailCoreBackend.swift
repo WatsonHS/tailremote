@@ -686,6 +686,7 @@ final class TailCoreSession: MediaTransportSession {
             result["targetBitrate"] = Int(st.target_bitrate_bps > 0 ? st.target_bitrate_bps : UInt64(currentTargetBps))
             result["pacingBitrate"] = Int(st.pacing_bitrate_bps)
             result["fecOverheadPct"] = Int(st.fec_overhead_pct)
+            result["fecPacketsSent"] = Int(st.fec_packets_sent)
             result["framesDroppedPacer"] = Int(st.frames_dropped_pacer)
             result["pacerQueueDepth"] = Int(st.pacer_queue_depth)
             if st.has_audio != 0 || st.audio_packets_sent > 0 {

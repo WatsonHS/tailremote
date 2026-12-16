@@ -122,6 +122,7 @@ final class TailBridgeClient: ObservableObject {
     private var failoverConfirmed: Bool = false
     private var preFailoverRTT: Double = 0
     private var lastFailoverRevertAt: Date = .distantPast
+    private var lastICERestartAt: Date = .distantPast
     private var pathRefreshTask: Task<Void, Never>?
     private var interfaceSwitchRefreshTask: Task<Void, Never>?
     private var needsHostPathRefreshOnReturn: Bool = false
@@ -185,9 +186,11 @@ final class TailBridgeClient: ObservableObject {
                 guard let self, self.sessionState.state == "connected" else { return }
                 if isHardStall {
                     self.mediaStallReconnectCount += 1
+                } else {
+                    // On a 5s soft media stall (e.g., after Wi-Fi <-> 5G switchover), try a
+                    // zero-teardown mid-session ICE restart before falling back to 10s reconnect.
+                    _ = await self.attemptMidSessionICERestart(reason: "soft-media-stall")
                 }
-                // Never call triggerRebindAndReSTUN() on soft media stalls: tearing down
-                // UDP/DERP sockets mid-session kills Disco hole-punching and drops DERP frames.
             }
         }
         webrtcSession.onLog = { [weak self] line in
@@ -938,6 +941,35 @@ final class TailBridgeClient: ObservableObject {
                     cont.resume(throwing: error)
                 }
             }
+        }
+    }
+
+    /// Attempts an in-place mid-session WebRTC ICE restart (cooldown-guarded) so Wi-Fi <-> 5G
+    /// handovers or stalled paths recover without tearing down the session.
+    @discardableResult
+    func attemptMidSessionICERestart(reason: String) async -> Bool {
+        guard sessionState.state == "connected" else { return false }
+        let now = Date()
+        guard now.timeIntervalSince(lastICERestartAt) >= 15.0 else { return false }
+        lastICERestartAt = now
+        let logMsg = "[session] attempting mid-session ICE restart (reason=\(reason))"
+        NSLog("[TailRemoteIOS] %@", logMsg)
+        DebugLogStore.shared.write(logMsg)
+        do {
+            try await webrtcSession.restartICE { [weak self] localOfferSDP in
+                guard let self else {
+                    throw NSError(domain: "TailBridge", code: -10, userInfo: [NSLocalizedDescriptionKey: "Client deallocated"])
+                }
+                return try await self.callBridgeJSON {
+                    Self.withCStringArg(localOfferSDP) { tb_relay_renegotiate_offer_json($0) }
+                }
+            }
+            return true
+        } catch {
+            let errMsg = "[session] mid-session ICE restart skipped/failed (\(reason)): \(error.localizedDescription)"
+            NSLog("[TailRemoteIOS] %@", errMsg)
+            DebugLogStore.shared.write(errMsg)
+            return false
         }
     }
 

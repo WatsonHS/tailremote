@@ -738,4 +738,224 @@ extension MediaTransportTests {
             disconnected.get() ? "YES" : "no"
         ))
     }
+
+    // MARK: - Test 14: Real Wire-Level RED + ULPFEC Interop & Recovery with Google libwebrtc
+
+    @MainActor
+    func test14_RealLibwebrtcRedUlpfecPacketRecovery() async throws {
+        try XCTSkipIf(Self.backend?.kind != .tailcore, "Wire-level RED+ULPFEC is TailCore-specific")
+
+        // Realistic 5G / WAN impaired profile: 80ms RTT, 12ms jitter, 4% random media loss.
+        let profile5G = UDPImpairmentProxy.Profile(
+            oneWayDelayMs: 40,
+            jitterMs: 12,
+            lossRate: 0.04,
+            forwardBandwidthMbps: nil,
+            maxQueueDelayMs: 140,
+            lossMediaOnly: true
+        )
+        let harness = try await makeConnectedHarness(
+            codec: "H264",
+            audio: false,
+            fps: 30,
+            maxBitrateMbps: 10,
+            profile: profile5G,
+            seed: 0xBEEF_0014
+        )
+        let feed = startVideoFeed(
+            session: harness.session,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            highEntropy: true
+        )
+        defer {
+            feed.cancel()
+            harness.close()
+        }
+
+        // Verify SDP answer actually negotiated RFC 2198 RED + RFC 5109 ULPFEC with libwebrtc.
+        let lowerAnswer = harness.initialAnswerSDP.lowercased()
+        XCTAssertTrue(lowerAnswer.contains("red/90000"), "Expected TailCore answer SDP to negotiate red/90000")
+        XCTAssertTrue(lowerAnswer.contains("ulpfec/90000"), "Expected TailCore answer SDP to negotiate ulpfec/90000")
+
+        // Stream for ~4.5s so RTCP RR triggers adaptive ULPFEC and libwebrtc receives & decodes FEC packets.
+        let gotInitial = await harness.receiver.waitForDecodedFrames(atLeast: 20, timeoutSeconds: 4.0)
+        XCTAssertTrue(gotInitial, "Expected receiver to decode initial frames under 4% loss + 80ms RTT")
+        try? await Task.sleep(for: .milliseconds(3200))
+
+        let outbound = await harness.session.stats(includeExtended: true)
+        let inbound = await harness.receiver.readInboundStats()
+        let proxyStats = harness.proxy.snapshotMetrics()
+        let decoded = harness.receiver.videoCollector.snapshot().count
+
+        let fecSent = (outbound["fecPacketsSent"] as? NSNumber)?.intValue ?? 0
+        let fecOverheadPct = (outbound["fecOverheadPct"] as? NSNumber)?.intValue ?? 0
+        let txNack = (outbound["nackCount"] as? NSNumber)?.intValue ?? 0
+        let txPli = (outbound["pliCount"] as? NSNumber)?.intValue ?? 0
+        let txRtx = (outbound["retransmittedPacketsSent"] as? NSNumber)?.intValue ?? 0
+
+        feed.cancel()
+        await feed.value
+        harness.close()
+
+        recordScore(String(
+            format: "[14] Wire RED+ULPFEC 4%% | decoded=%d | dropRnd=%d | fecTx=%d (%d%%) | nack=%d pli=%d rtx=%d | rxLost=%d",
+            decoded,
+            proxyStats.packetsDroppedRandomForward,
+            fecSent,
+            fecOverheadPct,
+            txNack,
+            txPli,
+            txRtx,
+            inbound.videoPacketsLost
+        ))
+
+        XCTAssertGreaterThan(decoded, 90, "Expected smooth ~30fps decoding under 4% loss + 80ms RTT, got \(decoded)")
+        XCTAssertGreaterThan(fecSent, 20, "Expected adaptive ULPFEC controller to emit FEC parity packets under 4% loss")
+        XCTAssertLessThanOrEqual(txPli, 2, "Expected ULPFEC bit-exact packet recovery without VideoToolbox decode failures (pli=\(txPli))")
+        // Verify real ULPFEC recovery lowers receiver-perceived packetsLost below raw forward drops.
+        XCTAssertLessThan(inbound.videoPacketsLost, proxyStats.packetsDroppedRandomForward, "Expected ULPFEC to reduce receiver-perceived packetsLost below raw dropped packets (rxLost=\(inbound.videoPacketsLost) dropRnd=\(proxyStats.packetsDroppedRandomForward))")
+
+        // Part 2: Pure ULPFEC bit-exact recovery proof with ZERO RTX (no rtx/90000 in SDP).
+        // Inject 6 targeted single-packet media drops (1st packet of 6 distinct frames, never dropping
+        // FEC packets) under 50ms RTT + 14ms jitter so adaptive ULPFEC activates with 0 RTX available.
+        // Every dropped media packet MUST be bit-for-bit reconstructed by libwebrtc's UlpfecReceiver
+        // or decoding stalls for 3s and fires PLI!
+        let pureProxy = try UDPImpairmentProxy(
+            profile: UDPImpairmentProxy.Profile(
+                oneWayDelayMs: 25,
+                jitterMs: 22,
+                lossRate: 0.0,
+                forwardBandwidthMbps: nil,
+                maxQueueDelayMs: 140,
+                lossMediaOnly: true
+            ),
+            seed: 0xFEC0_0014
+        )
+        let pureReceiver = BlackBoxReceiverPeer()
+        let pureSession = try XCTUnwrap(Self.backend).makeSession()
+        let pureConnected = LockedFlag()
+        pureSession.onConnected = { pureConnected.set() }
+
+        let rawPureOffer = try await pureReceiver.createInitialOffer(preferredCodec: "H264", audio: false)
+        let noRtxOffer = Self.stripVideoRTXFromSDP(rawPureOffer)
+        let proxiedPureOffer = pureProxy.rewriteOfferForSender(noRtxOffer)
+        let pureAns = try await pureSession.negotiateOffer(
+            MediaTransportOfferOptions(
+                sdp: proxiedPureOffer,
+                fps: 30,
+                maxBitrateMbps: 10,
+                codec: "H264",
+                preferredCodec: "H264",
+                audio: false,
+                hostIPs: ["127.0.0.1"],
+                direct: true
+            ),
+            onNegotiated: nil
+        )
+        XCTAssertTrue(pureAns.sdp.lowercased().contains("red/90000"), "Expected RED in no-RTX answer")
+        XCTAssertTrue(pureAns.sdp.lowercased().contains("ulpfec/90000"), "Expected ULPFEC in no-RTX answer")
+        XCTAssertFalse(pureAns.sdp.lowercased().contains("rtx/90000"), "Expected zero RTX in pure-ULPFEC answer")
+
+        try await pureReceiver.applyAnswer(pureProxy.rewriteAnswerForReceiver(pureAns.sdp))
+        let pureReady = await pureReceiver.waitUntilConnected(timeoutSeconds: 5.0)
+        XCTAssertTrue(pureReady, "Pure ULPFEC receiver failed to connect")
+
+        let pureFeed = startVideoFeed(session: pureSession, width: 1280, height: 720, fps: 30, highEntropy: true)
+        let pureInit = await pureReceiver.waitForDecodedFrames(atLeast: 20, timeoutSeconds: 4.0)
+        XCTAssertTrue(pureInit, "Pure ULPFEC receiver failed initial decode")
+
+        // Wait briefly for initial RTCP RR so adaptive FEC sees WAN jitter and engages ULPFEC.
+        for _ in 0..<25 {
+            let st = await pureSession.stats(includeExtended: true)
+            if ((st["fecPacketsSent"] as? NSNumber)?.intValue ?? 0) > 0 { break }
+            try? await Task.sleep(for: .milliseconds(120))
+        }
+        // Trigger 6 targeted single-packet media drops spaced 350ms apart with ZERO RTX!
+        let decodedBeforeDrops = pureReceiver.videoCollector.snapshot().count
+        let outBeforeDrops = await pureSession.stats(includeExtended: true)
+        let pliBeforeDrops = (outBeforeDrops["pliCount"] as? NSNumber)?.intValue ?? 0
+        for _ in 0..<6 {
+            pureProxy.dropNextNewVideoRTPTimestamp(count: 1)
+            try? await Task.sleep(for: .milliseconds(350))
+        }
+        try? await Task.sleep(for: .milliseconds(900))
+
+        let pureOut = await pureSession.stats(includeExtended: true)
+        let pureIn = await pureReceiver.readInboundStats()
+        let pureProxyStats = pureProxy.snapshotMetrics()
+        let pureDecoded = pureReceiver.videoCollector.snapshot().count
+        let pureDeltaDecoded = pureDecoded - decodedBeforeDrops
+        let pureFecSent = (pureOut["fecPacketsSent"] as? NSNumber)?.intValue ?? 0
+        let pureRtxSent = (pureOut["retransmittedPacketsSent"] as? NSNumber)?.intValue ?? 0
+        let purePli = (pureOut["pliCount"] as? NSNumber)?.intValue ?? 0
+        let pureDeltaPli = max(0, purePli - pliBeforeDrops)
+
+        pureFeed.cancel()
+        await pureFeed.value
+        pureSession.close()
+        pureReceiver.close()
+        pureProxy.stop()
+
+        recordScore(String(
+            format: "[14b] Pure ULPFEC (0 RTX)| dDecoded=%d (tot=%d) | drop1Pkt=%d | fecTx=%d | rtx=%d | dPLI=%d | rxLost=%d",
+            pureDeltaDecoded,
+            pureDecoded,
+            pureProxyStats.packetsDroppedBurstForward,
+            pureFecSent,
+            pureRtxSent,
+            pureDeltaPli,
+            pureIn.videoPacketsLost
+        ))
+
+        XCTAssertEqual(pureRtxSent, 0, "Expected zero RTX packets in pure-ULPFEC proof")
+        XCTAssertEqual(pureProxyStats.packetsDroppedBurstForward, 6, "Expected all 6 targeted single-packet media drops to fire")
+        XCTAssertGreaterThan(pureFecSent, 15, "Expected ULPFEC parity packets emitted in pure-ULPFEC mode")
+        XCTAssertEqual(pureDeltaPli, 0, "Expected ZERO PLI across 6 dropped media packets with 0 RTX (proving bit-exact libwebrtc ULPFEC recovery!)")
+        XCTAssertGreaterThanOrEqual(pureDeltaDecoded, 60, "Expected continuous ~30fps decoding across 6 dropped media packets with 0 RTX, got \(pureDeltaDecoded)")
+    }
+
+    private static func stripVideoRTXFromSDP(_ sdp: String) -> String {
+        let lines = sdp.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        var inVideo = false
+        var rtxPTs = Set<String>()
+        for line in lines {
+            if line.hasPrefix("m=") { inVideo = line.hasPrefix("m=video ") }
+            if inVideo, line.hasPrefix("a=rtpmap:"), line.lowercased().contains(" rtx/") {
+                let rest = line.dropFirst("a=rtpmap:".count)
+                if let pt = rest.split(separator: " ").first { rtxPTs.insert(String(pt)) }
+            }
+        }
+        inVideo = false
+        var out: [String] = []
+        for line in lines {
+            if line.hasPrefix("m=") {
+                inVideo = line.hasPrefix("m=video ")
+                if inVideo {
+                    let parts = line.split(separator: " ").map(String.init)
+                    if parts.count > 3 {
+                        let filtered = parts[0..<3] + parts[3...].filter { !rtxPTs.contains($0) }
+                        out.append(filtered.joined(separator: " "))
+                        continue
+                    }
+                }
+            }
+            if inVideo {
+                if line.hasPrefix("a=rtpmap:") || line.hasPrefix("a=fmtp:") || line.hasPrefix("a=rtcp-fb:") {
+                    if let colon = line.firstIndex(of: ":") {
+                        let rest = line[line.index(after: colon)...]
+                        if let pt = rest.split(separator: " ").first, rtxPTs.contains(String(pt)) {
+                            continue
+                        }
+                    }
+                }
+                if line.hasPrefix("a=rtcp-fb:") && line.lowercased().hasSuffix(" nack") {
+                    continue
+                }
+            }
+            out.append(line)
+        }
+        return out.joined(separator: "\r\n") + "\r\n"
+    }
 }

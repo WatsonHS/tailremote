@@ -31,6 +31,10 @@ struct ReceiverInboundStats {
     var videoKeyFramesDecoded: Int = 0
     var videoPacketsLost: Int = 0
     var videoBytesReceived: Int = 0
+    var videoFecPacketsReceived: Int = 0
+    var videoFecPacketsDiscarded: Int = 0
+    var videoNackCount: Int = 0
+    var videoPliCount: Int = 0
     var videoCodecMime: String = ""
     var audioPacketsReceived: Int = 0
     var audioBytesReceived: Int = 0
@@ -213,16 +217,26 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
         var out = ReceiverInboundStats()
         for stat in report.statistics.values where stat.type == "inbound-rtp" {
             let kind = stat.values["kind"] as? String
+            let ssrc = (stat.values["ssrc"] as? NSNumber)?.uint64Value ?? 0
+            // Ignore unsignaled SSRC=0 entries created by str0m TWCC allocation padding probes.
+            if ssrc == 0 { continue }
             let codecMime: String = {
                 guard let codecId = stat.values["codecId"] as? String,
                       let mime = report.statistics[codecId]?.values["mimeType"] as? String else { return "" }
                 return mime
             }()
             if kind == "video" {
-                out.videoKeyFramesDecoded = (stat.values["keyFramesDecoded"] as? NSNumber)?.intValue ?? 0
-                out.videoPacketsLost = (stat.values["packetsLost"] as? NSNumber)?.intValue ?? 0
-                out.videoBytesReceived = (stat.values["bytesReceived"] as? NSNumber)?.intValue ?? 0
-                out.videoCodecMime = codecMime
+                let bytes = (stat.values["bytesReceived"] as? NSNumber)?.intValue ?? 0
+                if bytes >= out.videoBytesReceived {
+                    out.videoKeyFramesDecoded = (stat.values["keyFramesDecoded"] as? NSNumber)?.intValue ?? 0
+                    out.videoPacketsLost = (stat.values["packetsLost"] as? NSNumber)?.intValue ?? 0
+                    out.videoBytesReceived = bytes
+                    out.videoFecPacketsReceived = (stat.values["fecPacketsReceived"] as? NSNumber)?.intValue ?? 0
+                    out.videoFecPacketsDiscarded = (stat.values["fecPacketsDiscarded"] as? NSNumber)?.intValue ?? 0
+                    out.videoNackCount = (stat.values["nackCount"] as? NSNumber)?.intValue ?? 0
+                    out.videoPliCount = (stat.values["pliCount"] as? NSNumber)?.intValue ?? 0
+                    out.videoCodecMime = codecMime
+                }
             } else if kind == "audio" {
                 out.audioPacketsReceived = (stat.values["packetsReceived"] as? NSNumber)?.intValue ?? 0
                 out.audioBytesReceived = (stat.values["bytesReceived"] as? NSNumber)?.intValue ?? 0
@@ -231,6 +245,15 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
             }
         }
         return out
+    }
+
+    func dumpVideoStats() async -> String {
+        let report = await peer.statistics()
+        var lines: [String] = []
+        for (id, stat) in report.statistics where stat.type == "inbound-rtp" || stat.type == "codec" {
+            lines.append("\(stat.type) [\(id)]: \(stat.values)")
+        }
+        return lines.sorted().joined(separator: "\n")
     }
 
     func close() {

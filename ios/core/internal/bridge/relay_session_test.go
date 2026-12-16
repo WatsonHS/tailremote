@@ -3,8 +3,11 @@ package bridge
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -173,5 +176,111 @@ func TestRelaySessionDynamicThrottleAndDirectRestore(t *testing.T) {
 	}
 	if capDS != 3 {
 		t.Fatalf("expected data-saver direct cap=3, got %d", capDS)
+	}
+}
+
+func TestRelaySessionRenegotiateIceRestartAndFallback(t *testing.T) {
+	var paths []string
+	var receivedOffer string
+	var mu sync.Mutex
+	allowRenegotiate := true
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		if s, ok := body["sdp"].(string); ok {
+			receivedOffer = s
+		}
+		allow := allowRenegotiate
+		mu.Unlock()
+
+		if strings.HasSuffix(r.URL.Path, "/renegotiate") && !allow {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"Unknown endpoint."}`))
+			return
+		}
+		ansSDP := "v=0\r\n" +
+			"o=- 1 3 IN IP4 0.0.0.0\r\n" +
+			"s=-\r\n" +
+			"t=0 0\r\n" +
+			"m=video 9 UDP/TLS/RTP/SAVPF 96\r\n" +
+			"c=IN IP4 0.0.0.0\r\n" +
+			"a=ice-ufrag:newans\r\n" +
+			"a=ice-pwd:newanspassword1234567890\r\n" +
+			"a=candidate:1 1 udp 2130706431 100.64.0.2 54321 typ host\r\n"
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]string{"sdp": ansSDP})
+	}))
+	defer srv.Close()
+
+	localConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen local: %v", err)
+	}
+	tsConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		localConn.Close()
+		t.Fatalf("listen ts: %v", err)
+	}
+	relay, err := NewUDPRelayFromConns(localConn, tsConn, netip.MustParseAddr("100.64.0.1"), nil, nil)
+	if err != nil {
+		localConn.Close()
+		tsConn.Close()
+		t.Fatalf("NewUDPRelayFromConns: %v", err)
+	}
+	defer relay.Close()
+
+	rs := NewRelaySession(NewNode(NodeCallbacks{}), RelayCallbacks{})
+	rs.mu.Lock()
+	rs.relay = relay
+	rs.hostBaseURL = srv.URL
+	rs.sessionID = "sess-ice"
+	rs.httpClientOverride = srv.Client()
+	rs.mu.Unlock()
+
+	offerSDP := "v=0\r\n" +
+		"o=- 1 3 IN IP4 127.0.0.1\r\n" +
+		"s=-\r\n" +
+		"t=0 0\r\n" +
+		"m=video 9 UDP/TLS/RTP/SAVPF 96\r\n" +
+		"c=IN IP4 127.0.0.1\r\n" +
+		"a=ice-ufrag:newoffer\r\n" +
+		"a=ice-pwd:newofferpassword1234567890\r\n" +
+		"a=candidate:1 1 udp 2130706431 127.0.0.1 41234 typ host\r\n"
+
+	// 1) Primary /renegotiate route succeeds and updates loopback + remote UDP addresses.
+	ans, err := rs.RenegotiateOffer(offerSDP)
+	if err != nil {
+		t.Fatalf("RenegotiateOffer failed: %v", err)
+	}
+	if !strings.Contains(receivedOffer, "100.64.0.1") {
+		t.Fatalf("expected rewritten offer to carry tsnet IP 100.64.0.1, got:\n%s", receivedOffer)
+	}
+	if !strings.Contains(ans, "127.0.0.1") {
+		t.Fatalf("expected rewritten answer to carry loopback IP 127.0.0.1, got:\n%s", ans)
+	}
+	if lp := relay.LocalPeerAddr(); lp == nil || lp.Port != 41234 {
+		t.Fatalf("expected relay local peer port 41234, got %v", lp)
+	}
+	if rp := relay.RemoteAddr(); rp == nil || rp.Port != 54321 {
+		t.Fatalf("expected relay remote peer port 54321, got %v", rp)
+	}
+
+	// 2) Older host returning 404 on /renegotiate cleanly falls back to /audio.
+	mu.Lock()
+	allowRenegotiate = false
+	paths = nil
+	mu.Unlock()
+	if _, err := rs.RenegotiateOffer(offerSDP); err != nil {
+		t.Fatalf("RenegotiateOffer /audio fallback failed: %v", err)
+	}
+	mu.Lock()
+	gotPaths := append([]string(nil), paths...)
+	mu.Unlock()
+	if len(gotPaths) != 2 || gotPaths[0] != "/api/sessions/sess-ice/renegotiate" || gotPaths[1] != "/api/sessions/sess-ice/audio" {
+		t.Fatalf("expected [/renegotiate, /audio] fallback sequence, got %v", gotPaths)
 	}
 }

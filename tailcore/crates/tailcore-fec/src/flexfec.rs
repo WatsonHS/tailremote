@@ -219,6 +219,7 @@ mod tests {
                 timestamp: 180_000,
                 payload_type: 102,
                 marker: i == 23,
+                has_extension: false,
                 payload: p.as_slice(),
             })
             .collect();
@@ -249,6 +250,7 @@ mod tests {
                     timestamp: *ts,
                     payload_type: *pt,
                     marker: *m,
+                    has_extension: false,
                     payload: b.as_slice(),
                 })
                 .collect();

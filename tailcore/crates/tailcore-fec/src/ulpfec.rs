@@ -5,6 +5,10 @@ pub struct SourcePacketRef<'a> {
     pub timestamp: u32,
     pub payload_type: u8,
     pub marker: bool,
+    /// True when the wire RTP packet carries an RTP header extension block (`X = 1`),
+    /// which must be XORed into RFC 5109 `X_recovery` (bit 4 of FEC header byte 0)
+    /// and prepended (with mutable extension values zeroed) to `payload`.
+    pub has_extension: bool,
     pub payload: &'a [u8],
 }
 
@@ -38,7 +42,12 @@ pub fn encode_ulpfec_group(sources: &[SourcePacketRef<'_>], repair_count: usize)
     let count = sources.len().min(48);
     let slice = &sources[..count];
     let sn_base = slice[0].seq_no;
-    let long_mask = count > 16;
+    let max_delta = slice
+        .iter()
+        .map(|p| p.seq_no.wrapping_sub(sn_base) as usize)
+        .max()
+        .unwrap_or(0);
+    let long_mask = max_delta >= 16;
     let repair_count = repair_count.min(count).max(1);
 
     // Build protection index sets: interleaved stride groups + orthogonal row blocks when repair_count >= 3.
@@ -90,7 +99,7 @@ pub fn encode_ulpfec_group(sources: &[SourcePacketRef<'_>], repair_count: usize)
                 mask |= 1u64 << (15 - delta);
             }
             max_len = max_len.max(pkt.payload.len());
-            byte0_xor ^= 0;
+            byte0_xor ^= (pkt.has_extension as u8) << 4;
             byte1_xor ^= ((pkt.marker as u8) << 7) | (pkt.payload_type & 0x7F);
             ts_xor ^= pkt.timestamp;
             len_xor ^= pkt.payload.len() as u16;
@@ -229,6 +238,7 @@ mod tests {
                 timestamp: 90_000,
                 payload_type: 96,
                 marker: i == 9,
+                has_extension: true,
                 payload: p.as_slice(),
             })
             .collect();
@@ -236,6 +246,9 @@ mod tests {
         // 2 interleaved parity packets => recovers 2 consecutive lost packets (seq 1003 & 1004)!
         let fecs = encode_ulpfec_group(&sources, 2);
         assert_eq!(fecs.len(), 2);
+        // Each parity group protects 5 (odd) packets with has_extension=true => X_recovery bit (0x10) must be set.
+        assert_eq!(fecs[0].bytes[0] & 0x10, 0x10);
+        assert_eq!(fecs[1].bytes[0] & 0x10, 0x10);
 
         let received: Vec<SourcePacketRef<'_>> = sources
             .iter()

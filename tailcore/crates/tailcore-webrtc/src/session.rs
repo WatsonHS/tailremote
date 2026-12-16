@@ -16,7 +16,9 @@ use str0m::rtp::{RtpWrite, SeqNo};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
 use tailcore_bwe::{BweConfig, BweController, PacerConfig, PacketPriority, TokenBucketPacer};
-use tailcore_fec::{FecConfig, FecController};
+use tailcore_fec::{
+    encode_ulpfec_group, wrap_red_single, FecConfig, FecController, SourcePacketRef,
+};
 use tailcore_proto::packetizer::{packetize_video_frame, DEFAULT_MAX_RTP_PAYLOAD};
 use tailcore_proto::{
     DataChannelKind, FecMode, NetworkProfile, TransportMode, TransportStats, VideoCodec,
@@ -24,7 +26,8 @@ use tailcore_proto::{
 };
 
 use crate::sdp_helper::{
-    extract_fmtp_param, extract_sdp_attr, filter_host_ips, find_fmtp_for_pt, inspect_sdp,
+    build_str0m_zeroed_video_ext_header, extract_fmtp_param, extract_sdp_attr, filter_host_ips,
+    find_fmtp_for_pt, inspect_sdp, prepare_offer_for_video_red, restore_answer_video_red_ulpfec,
 };
 use crate::waiter::WakePipe;
 
@@ -298,6 +301,16 @@ struct BoundSocket {
     local_addr: SocketAddr,
 }
 
+struct ProtectedVideoPacket {
+    seq_no: u16,
+    timestamp: u32,
+    payload_type: u8,
+    marker: bool,
+    has_extension: bool,
+    /// `[zeroed_ext_header..., raw_media_payload...]` matching libwebrtc `ZeroMutableExtensions()`.
+    after_rtp12: Vec<u8>,
+}
+
 struct IoRunner {
     config: SessionConfig,
     callbacks: SessionCallbacks,
@@ -316,6 +329,15 @@ struct IoRunner {
 
     video_mid: Option<Mid>,
     video_pt: Option<Pt>,
+    video_red_pt: Option<Pt>,
+    video_ulpfec_pt: Option<u8>,
+    video_has_rtx: bool,
+    video_zeroed_ext_header: Vec<u8>,
+    video_zeroed_ext_header_no_mid: Vec<u8>,
+    remote_acked_video_ssrc: bool,
+    fec_frame_active: bool,
+    fec_frame_is_keyframe: bool,
+    fec_frame_packets: Vec<ProtectedVideoPacket>,
     video_codec: VideoCodec,
     video_seq: u64,
     video_frame_counter: u64,
@@ -354,6 +376,7 @@ struct IoRunner {
     // Counters for stats snapshot
     video_packets_sent: u64,
     video_bytes_sent: u64,
+    fec_packets_sent: u64,
     audio_packets_sent: u64,
     audio_bytes_sent: u64,
     str0m_video_bytes_total: u64,
@@ -362,6 +385,8 @@ struct IoRunner {
     pli_count: u64,
     fir_count: u64,
     rtcp_rr_received: u64,
+    last_rr_max_seq: Option<u64>,
+    last_rr_packets_lost: u64,
     last_stats_publish: Instant,
 }
 
@@ -412,6 +437,15 @@ impl IoRunner {
             disconnected_notified: false,
             video_mid: None,
             video_pt: None,
+            video_red_pt: None,
+            video_ulpfec_pt: None,
+            video_has_rtx: false,
+            video_zeroed_ext_header: Vec::new(),
+            video_zeroed_ext_header_no_mid: Vec::new(),
+            remote_acked_video_ssrc: false,
+            fec_frame_active: false,
+            fec_frame_is_keyframe: false,
+            fec_frame_packets: Vec::with_capacity(48),
             video_codec: VideoCodec::H264,
             video_seq: 1,
             video_frame_counter: 0,
@@ -440,6 +474,7 @@ impl IoRunner {
             last_alloc_probe_at: None,
             video_packets_sent: 0,
             video_bytes_sent: 0,
+            fec_packets_sent: 0,
             audio_packets_sent: 0,
             audio_bytes_sent: 0,
             str0m_video_bytes_total: 0,
@@ -448,6 +483,8 @@ impl IoRunner {
             pli_count: 0,
             fir_count: 0,
             rtcp_rr_received: 0,
+            last_rr_max_seq: None,
+            last_rr_packets_lost: 0,
             last_stats_publish: now,
         }
     }
@@ -769,6 +806,26 @@ impl IoRunner {
             cfg = cfg.enable_h265(true);
         }
 
+        // Register a trailing H266 alias slot when the remote peer offers video RED+ULPFEC so
+        // str0m negotiates the peer's RED PT (and optional RED-RTX PT) on the primary video SSRC.
+        if self.config.fec_mode != FecMode::Off
+            && self.config.fec_max_overhead_pct > 0
+            && offer_summary.video_red_pt.is_some()
+            && offer_summary.video_ulpfec_pt.is_some()
+        {
+            let red_rtx_slot = offer_summary
+                .video_red_rtx_pt
+                .map(|_| Pt::new_with_value(101));
+            cfg.codec_config().add_config(
+                Pt::new_with_value(100),
+                red_rtx_slot,
+                Codec::H266,
+                Frequency::NINETY_KHZ,
+                None,
+                FormatParams::default(),
+            );
+        }
+
         cfg.build(now)
     }
 
@@ -780,6 +837,12 @@ impl IoRunner {
         let now = Instant::now();
         self.bind_sockets()?;
 
+        let offer_info = inspect_sdp(offer_sdp);
+        let enable_red_ulpfec = self.config.fec_mode != FecMode::Off
+            && self.config.fec_max_overhead_pct > 0
+            && offer_info.video_red_pt.is_some()
+            && offer_info.video_ulpfec_pt.is_some();
+
         let mut rtc = self.build_rtc(offer_sdp, now);
         for bs in &self.sockets {
             if let Ok(cand) = Candidate::host(bs.local_addr, "udp") {
@@ -787,13 +850,28 @@ impl IoRunner {
             }
         }
 
-        let offer = SdpOffer::from_sdp_string(offer_sdp)
+        let str0m_offer_sdp = if let (true, Some(red_pt)) = (enable_red_ulpfec, offer_info.video_red_pt) {
+            prepare_offer_for_video_red(offer_sdp, red_pt)
+        } else {
+            offer_sdp.to_string()
+        };
+
+        let offer = SdpOffer::from_sdp_string(&str0m_offer_sdp)
             .map_err(|e| format!("invalid offer SDP: {e}"))?;
         let answer = rtc
             .sdp_api()
             .accept_offer(offer)
             .map_err(|e| format!("accept_offer failed: {e}"))?;
-        let answer_str = answer.to_sdp_string();
+        let raw_answer_str = answer.to_sdp_string();
+        let answer_str = if let (true, Some(red_pt), Some(ulp_pt)) = (
+            enable_red_ulpfec,
+            offer_info.video_red_pt,
+            offer_info.video_ulpfec_pt,
+        ) {
+            restore_answer_video_red_ulpfec(&raw_answer_str, red_pt, ulp_pt)
+        } else {
+            raw_answer_str
+        };
 
         // Configure BWE min/desired range (allows probing up to max_bitrate_bps).
         rtc.bwe().set_bitrate(
@@ -801,12 +879,36 @@ impl IoRunner {
             Bitrate::bps(self.bwe.max_bitrate_bps()),
         );
 
-        // Extract negotiated video/audio MID, PT, codec, profile-level-id, fmtp.
-        let offer_info = inspect_sdp(offer_sdp);
+        // Extract negotiated video/audio MID, PT, codec, profile-level-id, fmtp, RED+ULPFEC, and extmaps.
         let ans_info = inspect_sdp(&answer_str);
-
-        self.fec
-            .set_peer_capabilities(offer_info.video_has_flexfec, offer_info.video_has_ulpfec);
+        self.video_has_rtx = ans_info.video_has_rtx;
+        if let (Some(red_pt), Some(ulp_pt)) = (ans_info.video_red_pt, ans_info.video_ulpfec_pt) {
+            self.video_red_pt = Some(Pt::new_with_value(red_pt));
+            self.video_ulpfec_pt = Some(ulp_pt);
+            let mid_pair = ans_info
+                .video_extmap_mid_id
+                .zip(ans_info.video_mid.as_deref());
+            self.video_zeroed_ext_header = build_str0m_zeroed_video_ext_header(
+                ans_info.video_extmap_ast_id,
+                ans_info.video_extmap_tcc_id,
+                mid_pair,
+                ans_info.video_extmap_needs_two_byte,
+            );
+            self.video_zeroed_ext_header_no_mid = build_str0m_zeroed_video_ext_header(
+                ans_info.video_extmap_ast_id,
+                ans_info.video_extmap_tcc_id,
+                None,
+                ans_info.video_extmap_needs_two_byte,
+            );
+            // Wire FEC transport currently uses universal RFC 2198 RED + RFC 5109 ULPFEC.
+            self.fec.set_peer_capabilities(false, true);
+        } else {
+            self.video_red_pt = None;
+            self.video_ulpfec_pt = None;
+            self.video_zeroed_ext_header.clear();
+            self.video_zeroed_ext_header_no_mid.clear();
+            self.fec.set_peer_capabilities(false, false);
+        }
 
         if let (Some(mid_s), Some(pt_u8)) = (&ans_info.video_mid, ans_info.video_pt) {
             let mid = Mid::from(mid_s.as_str());
@@ -879,13 +981,32 @@ impl IoRunner {
                 && !new_pwd.is_empty()
                 && new_pwd != self.remote_ice_pwd);
 
-        let offer = SdpOffer::from_sdp_string(offer_sdp)
+        let offer_info = inspect_sdp(offer_sdp);
+        let preserve_red_ulpfec = self.video_red_pt.is_some()
+            && offer_info.video_red_pt.is_some()
+            && offer_info.video_ulpfec_pt.is_some();
+        let str0m_offer_sdp = if let (true, Some(red_pt)) = (preserve_red_ulpfec, offer_info.video_red_pt) {
+            prepare_offer_for_video_red(offer_sdp, red_pt)
+        } else {
+            offer_sdp.to_string()
+        };
+
+        let offer = SdpOffer::from_sdp_string(&str0m_offer_sdp)
             .map_err(|e| format!("invalid renegotiation offer SDP: {e}"))?;
         let answer = rtc
             .sdp_api()
             .accept_offer(offer)
             .map_err(|e| format!("renegotiate accept_offer failed: {e}"))?;
-        let answer_str = answer.to_sdp_string();
+        let raw_answer_str = answer.to_sdp_string();
+        let answer_str = if let (true, Some(red_pt), Some(ulp_pt)) = (
+            preserve_red_ulpfec,
+            offer_info.video_red_pt,
+            offer_info.video_ulpfec_pt,
+        ) {
+            restore_answer_video_red_ulpfec(&raw_answer_str, red_pt, ulp_pt)
+        } else {
+            raw_answer_str
+        };
 
         if is_ice_restart {
             self.remote_ice_ufrag = new_ufrag;
@@ -978,9 +1099,13 @@ impl IoRunner {
             let payload_len = pkt.payload.len();
             let written = match pkt.priority {
                 PacketPriority::Audio => self.write_audio_rtp(pkt.payload, pkt.rtp_timestamp, now),
-                PacketPriority::Video => {
-                    self.write_video_rtp(pkt.payload, pkt.rtp_timestamp, pkt.marker, now)
-                }
+                PacketPriority::Video => self.write_video_rtp(
+                    pkt.payload,
+                    pkt.rtp_timestamp,
+                    pkt.marker,
+                    pkt.is_keyframe,
+                    now,
+                ),
                 PacketPriority::Fec | PacketPriority::Control => false,
             };
             if written {
@@ -1000,34 +1125,174 @@ impl IoRunner {
         }
     }
 
+    fn fec_wire_ready(&self) -> bool {
+        self.video_red_pt.is_some()
+            && self.video_ulpfec_pt.is_some()
+            && (self.video_has_rtx || self.remote_acked_video_ssrc)
+    }
+
+    fn flush_ulpfec_group(&mut self, now: Instant) {
+        if self.fec_frame_packets.is_empty() {
+            return;
+        }
+        let (Some(red_pt), Some(ulpfec_pt), Some(mid)) =
+            (self.video_red_pt, self.video_ulpfec_pt, self.video_mid)
+        else {
+            self.fec_frame_packets.clear();
+            return;
+        };
+        let repair_n = self
+            .fec
+            .repair_packet_count(self.fec_frame_packets.len(), self.fec_frame_is_keyframe);
+        if repair_n == 0 {
+            self.fec_frame_packets.clear();
+            return;
+        }
+        let last_ts = self
+            .fec_frame_packets
+            .last()
+            .map(|p| p.timestamp)
+            .unwrap_or(0);
+        let refs: Vec<SourcePacketRef<'_>> = self
+            .fec_frame_packets
+            .iter()
+            .map(|p| SourcePacketRef {
+                seq_no: p.seq_no,
+                timestamp: p.timestamp,
+                payload_type: p.payload_type,
+                marker: p.marker,
+                has_extension: p.has_extension,
+                payload: p.after_rtp12.as_slice(),
+            })
+            .collect();
+        let fec_packets = encode_ulpfec_group(&refs, repair_n);
+        self.fec_frame_packets.clear();
+
+        let Some(rtc) = self.rtc.as_mut() else {
+            return;
+        };
+        if !rtc.is_alive() {
+            return;
+        }
+        if let Some(tx) = rtc.direct_api().stream_tx_by_mid(mid, None) {
+            for fec_pkt in fec_packets {
+                let red_fec = wrap_red_single(ulpfec_pt, &fec_pkt.bytes);
+                let fec_len = red_fec.len();
+                let seq = SeqNo::from(self.video_seq);
+                self.video_seq += 1;
+                // Keep ULPFEC packets nackable so if an FEC packet itself is dropped on an
+                // H.264/H.265 stream (which uses RtpSeqNumOnlyRefFinder without PictureID),
+                // libwebrtc's NACK fills the sequence-number gap instead of stalling for 3s.
+                let write = RtpWrite::new(red_pt, seq, last_ts, now, red_fec)
+                    .marker(false)
+                    .nackable(true);
+                tx.write_rtp(write);
+                self.fec_packets_sent += 1;
+                self.video_packets_sent += 1;
+                self.video_bytes_sent += fec_len as u64;
+                self.bwe.on_media_sent(fec_len, now);
+            }
+        }
+    }
+
     fn write_video_rtp(
         &mut self,
         payload: Arc<[u8]>,
         rtp_timestamp: u32,
         marker: bool,
+        is_keyframe: bool,
         now: Instant,
     ) -> bool {
-        let (Some(rtc), Some(mid), Some(pt)) = (self.rtc.as_mut(), self.video_mid, self.video_pt)
-        else {
+        let (Some(mid), Some(inner_pt)) = (self.video_mid, self.video_pt) else {
             return false;
         };
-        if !rtc.is_alive() {
+
+        // Decide RED+ULPFEC protection at the start of each frame so every packet in the frame
+        // uses a consistent PT and contiguous sequence-number protection mask.
+        if !self.fec_frame_active && self.fec_frame_packets.is_empty() {
+            let dec = self.fec.current_decision();
+            let want_fec = self.fec_wire_ready()
+                && (dec.overhead_pct > 0 || (is_keyframe && dec.keyframe_overhead_pct > 0));
+            self.fec_frame_active = want_fec;
+            self.fec_frame_is_keyframe = is_keyframe;
+        }
+
+        let use_red = self.fec_frame_active && self.video_red_pt.is_some();
+        let write_pt = if use_red {
+            self.video_red_pt.unwrap()
+        } else {
+            inner_pt
+        };
+
+        let seq_u64 = self.video_seq;
+        let written = {
+            let Some(rtc) = self.rtc.as_mut() else {
+                return false;
+            };
+            if !rtc.is_alive() {
+                return false;
+            }
+            if let Some(tx) = rtc.direct_api().stream_tx_by_mid(mid, None) {
+                let seq = SeqNo::from(seq_u64);
+                self.video_seq += 1;
+                if use_red {
+                    let red_payload = wrap_red_single(*inner_pt, &payload);
+                    let len = red_payload.len() as u64;
+                    let write = RtpWrite::new(write_pt, seq, rtp_timestamp, now, red_payload)
+                        .marker(marker)
+                        .nackable(true);
+                    tx.write_rtp(write);
+                    self.video_packets_sent += 1;
+                    self.video_bytes_sent += len;
+                } else {
+                    let len = payload.len() as u64;
+                    let write = RtpWrite::new(write_pt, seq, rtp_timestamp, now, payload.clone())
+                        .marker(marker)
+                        .nackable(true);
+                    tx.write_rtp(write);
+                    self.video_packets_sent += 1;
+                    self.video_bytes_sent += len;
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        if !written {
             return false;
         }
-        let len = payload.len() as u64;
-        if let Some(tx) = rtc.direct_api().stream_tx_by_mid(mid, None) {
-            let seq = SeqNo::from(self.video_seq);
-            self.video_seq += 1;
-            let write = RtpWrite::new(pt, seq, rtp_timestamp, now, payload)
-                .marker(marker)
-                .nackable(true);
-            tx.write_rtp(write);
-            self.video_packets_sent += 1;
-            self.video_bytes_sent += len;
-            true
-        } else {
-            false
+
+        if use_red {
+            // In str0m 0.26.0, when video RTX is negotiated, `remote_acked_ssrc` stays false so
+            // MID is always attached on outgoing primary video packets; without RTX, MID is omitted
+            // once `remote_acked_video_ssrc` becomes true.
+            let ext = if self.video_has_rtx || !self.remote_acked_video_ssrc {
+                &self.video_zeroed_ext_header
+            } else {
+                &self.video_zeroed_ext_header_no_mid
+            };
+            let mut after_rtp12 = Vec::with_capacity(ext.len() + payload.len());
+            after_rtp12.extend_from_slice(ext);
+            after_rtp12.extend_from_slice(&payload);
+            self.fec_frame_packets.push(ProtectedVideoPacket {
+                seq_no: seq_u64 as u16,
+                timestamp: rtp_timestamp,
+                payload_type: *inner_pt,
+                marker,
+                has_extension: !ext.is_empty(),
+                after_rtp12,
+            });
+            if marker || self.fec_frame_packets.len() >= 48 {
+                self.flush_ulpfec_group(now);
+            }
         }
+        if marker {
+            self.fec_frame_active = false;
+            self.fec_frame_is_keyframe = false;
+        }
+
+        true
     }
 
     fn write_audio_rtp(&mut self, payload: Arc<[u8]>, rtp_timestamp: u32, now: Instant) -> bool {
@@ -1326,12 +1591,31 @@ impl IoRunner {
                     self.fir_count = ms.firs;
 
                     let rtt_ms = ms.rtt.map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
-                    let loss = ms.loss.map(|l| l as f64).unwrap_or(0.0);
                     let jitter_ms = ms
                         .remote
                         .as_ref()
                         .map(|r| (r.jitter as f64) / 90.0)
-                        .unwrap_or(0.0);
+                        .unwrap_or(self.bwe.jitter_ms());
+                    // Compute exact RFC 3550 loss fraction from Receiver Report sequence/loss deltas
+                    // (immune to TWCC jitter false-positives and sub-interval ms.loss == None gaps).
+                    let mut loss = ms.loss.map(|l| l as f64).unwrap_or(self.bwe.loss_rate());
+                    if let Some(ref r) = ms.remote {
+                        self.remote_acked_video_ssrc = true;
+                        let max_seq = *r.maximum_sequence_number;
+                        if let Some(prev_seq) = self.last_rr_max_seq {
+                            if max_seq > prev_seq {
+                                let expected = max_seq - prev_seq;
+                                let delta_lost =
+                                    r.packets_lost.saturating_sub(self.last_rr_packets_lost);
+                                loss = (delta_lost as f64 / expected as f64).clamp(0.0, 1.0);
+                                self.last_rr_max_seq = Some(max_seq);
+                                self.last_rr_packets_lost = r.packets_lost;
+                            }
+                        } else {
+                            self.last_rr_max_seq = Some(max_seq);
+                            self.last_rr_packets_lost = r.packets_lost;
+                        }
+                    }
                     if ms.remote.is_some() || ms.rtt.is_some() || ms.loss.is_some() {
                         self.rtcp_rr_received += 1;
                     }
@@ -1342,8 +1626,12 @@ impl IoRunner {
                         self.bwe.jitter_ms(),
                         self.bwe.loss_rate(),
                     );
-                    // Only deduct FEC headroom when FEC is actually active on wire.
-                    self.bwe.set_fec_overhead_pct(0);
+                    let active_fec_pct = if self.fec_wire_ready() {
+                        fec_dec.overhead_pct
+                    } else {
+                        0
+                    };
+                    self.bwe.set_fec_overhead_pct(active_fec_pct);
                     let dec = self.bwe.decision(now);
                     self.pacer
                         .update_config(dec.pacing_bps, self.target_fps, self.bwe.profile_params());
@@ -1358,7 +1646,15 @@ impl IoRunner {
                     }
                     if let Some(rtt) = pair.current_round_trip_time.or(ps.rtt) {
                         let rtt_ms = rtt.as_secs_f64() * 1000.0;
-                        let loss = ps.egress_loss_fraction.map(|l| l as f64).unwrap_or(self.bwe.loss_rate());
+                        // Keep exact RTCP RR loss rate once RR telemetry is flowing; do not let
+                        // jitter-sensitive TWCC egress_loss_fraction inflate FEC overhead.
+                        let loss = if self.rtcp_rr_received > 0 {
+                            self.bwe.loss_rate()
+                        } else {
+                            ps.egress_loss_fraction
+                                .map(|l| l as f64)
+                                .unwrap_or(self.bwe.loss_rate())
+                        };
                         self.bwe.on_rtcp_stats(rtt_ms, loss, self.bwe.jitter_ms(), now);
                     }
                 }
@@ -1478,7 +1774,7 @@ impl IoRunner {
             st.pacing_bitrate_bps = dec.pacing_bps;
             st.fec_bitrate_bps = dec.fec_bps;
             st.fec_overhead_pct = self.fec.current_decision().overhead_pct;
-            st.fec_packets_sent = 0;
+            st.fec_packets_sent = self.fec_packets_sent;
             st.fec_recovered_est = 0;
             st.video_packets_sent = self.video_packets_sent;
             st.video_bytes_sent = self.video_bytes_sent;

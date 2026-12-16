@@ -387,6 +387,101 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 	}, nil
 }
 
+// RenegotiateOffer performs a mid-session SDP renegotiation (such as a libwebrtc ICE restart
+// after a Wi-Fi <-> 5G switchover or stalled media path) while reusing the active UDPRelay
+// and session ID. Posts to /api/sessions/<id>/renegotiate and automatically falls back to
+// /api/sessions/<id>/audio when talking to older hosts.
+func (s *RelaySession) RenegotiateOffer(localOfferSDP string) (string, error) {
+	if strings.TrimSpace(localOfferSDP) == "" {
+		return "", errors.New("empty renegotiation offer SDP")
+	}
+
+	s.mu.Lock()
+	relay := s.relay
+	baseURL := s.hostBaseURL
+	sid := s.sessionID
+	client := s.httpClientOverride
+	s.mu.Unlock()
+
+	if relay == nil || baseURL == "" || sid == "" {
+		return "", errors.New("no active relay session to renegotiate")
+	}
+	if client == nil {
+		var err error
+		client, err = s.node.HTTPClient(false)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	if newLocalPeer, err := ExtractLoopbackCandidate(localOfferSDP); err == nil && newLocalPeer != nil {
+		relay.SetLocalPeerAddr(newLocalPeer)
+	}
+
+	rewrittenOffer, err := RewriteOfferSDP(localOfferSDP, relay.TSNetIP(), relay.TSNetPort())
+	if err != nil {
+		return "", err
+	}
+
+	rawBody, err := json.Marshal(map[string]any{"sdp": rewrittenOffer})
+	if err != nil {
+		return "", err
+	}
+
+	postTo := func(endpoint string) (int, []byte, error) {
+		reqCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURL+endpoint, bytes.NewReader(rawBody))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", baseURL)
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+		return resp.StatusCode, b, readErr
+	}
+
+	status, respBytes, err := postTo("/api/sessions/" + sid + "/renegotiate")
+	if err != nil {
+		return "", err
+	}
+	if status == http.StatusNotFound {
+		// Backward compatibility with hosts exposing renegotiation only under /audio.
+		status, respBytes, err = postTo("/api/sessions/" + sid + "/audio")
+		if err != nil {
+			return "", err
+		}
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("renegotiate HTTP %d: %s", status, strings.TrimSpace(string(respBytes)))
+	}
+
+	var answer struct {
+		SDP string `json:"sdp"`
+	}
+	if err := json.Unmarshal(respBytes, &answer); err != nil || strings.TrimSpace(answer.SDP) == "" {
+		return "", errors.New("invalid renegotiation SDP answer from host")
+	}
+
+	if candidates := ExtractRemoteCandidates(answer.SDP); len(candidates) > 0 {
+		if remoteTarget := SelectRemoteCandidate(candidates, relay.TSNetIP().Is4()); remoteTarget != nil {
+			relay.SetRemoteAddr(remoteTarget)
+		}
+	}
+
+	rewrittenAnswer, err := RewriteAnswerSDP(answer.SDP, "127.0.0.1", relay.LocalPort())
+	if err != nil {
+		return "", err
+	}
+	s.logf("[session] mid-session ICE restart/renegotiation applied (sid=%s relay=127.0.0.1:%d)", sid, relay.LocalPort())
+	return rewrittenAnswer, nil
+}
+
 func relayTargetBitrateMbps(rttMs float64) int {
 	switch {
 	case rttMs >= 200.0:
