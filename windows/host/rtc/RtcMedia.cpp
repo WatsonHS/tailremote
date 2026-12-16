@@ -20,7 +20,9 @@ VideoPipeline::VideoPipeline(Display display,
                              std::function<void()> onFatalStop,
                              std::function<void(bool)> onCursorEmbedded,
                              std::function<void(const char*)> onCursorShape)
-    : targetBitrate_(std::max(300000, initialBitrate)) {
+    : targetBitrate_(std::max(300000, initialBitrate)),
+      maxWidth_(std::max(0, fitPolicy.maxWidth)),
+      maxHeight_(std::max(0, fitPolicy.maxHeight)) {
     worker_ = std::jthread([this, display, stats = std::move(stats), codec, h264Profile, fitPolicy,
                             onPacket = std::move(onPacket),
                             onBoundsChanged = std::move(onBoundsChanged),
@@ -39,7 +41,9 @@ VideoPipeline::VideoPipeline(Display display,
         auto targetSizeFor = [&](const Display& d, int fps) -> PixelSize {
             const int nativeW = std::max(2, static_cast<int>(std::max<LONG>(0, d.bounds.right - d.bounds.left)));
             const int nativeH = std::max(2, static_cast<int>(std::max<LONG>(0, d.bounds.bottom - d.bounds.top)));
-            return fittedPixelSize(nativeW, nativeH, fps, fitPolicy.limits, fitPolicy.maxWidth, fitPolicy.maxHeight);
+            return fittedPixelSize(nativeW, nativeH, fps, fitPolicy.limits,
+                                   maxWidth_.load(std::memory_order_relaxed),
+                                   maxHeight_.load(std::memory_order_relaxed));
         };
 
         auto refreshDisplay = [&]() -> bool {
@@ -501,6 +505,11 @@ VideoPipeline::~VideoPipeline() {
 
 void VideoPipeline::setTargetBitrate(int bps) {
     targetBitrate_.store(std::max(300000, bps), std::memory_order_relaxed);
+}
+
+void VideoPipeline::setMaxSize(int maxWidth, int maxHeight) {
+    maxWidth_.store(std::max(0, maxWidth), std::memory_order_relaxed);
+    maxHeight_.store(std::max(0, maxHeight), std::memory_order_relaxed);
 }
 
 bool VideoPipeline::switchDisplay(Display nextDisplay) {

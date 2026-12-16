@@ -248,9 +248,11 @@ final class MediaEngine {
         }
     }
 
-    func updateStream(sessionID: String, maxBitrateMbps: Int?, updateBitrate: Bool, fps: Int?, showCursor: Bool? = nil) async throws -> Bool {
+    func updateStream(sessionID: String, maxBitrateMbps: Int?, updateBitrate: Bool, fps: Int?,
+                      showCursor: Bool? = nil, maxCaptureSize: (width: Int, height: Int)? = nil,
+                      updateMaxSize: Bool = false) async throws -> Bool {
         guard let session = sessions[sessionID] else { return false }
-        if fps != nil || showCursor != nil {
+        if fps != nil || showCursor != nil || updateMaxSize {
             return try await session.serializedSwitch { [weak self] in
                 guard let self, self.sessions[sessionID] === session else { return false }
                 guard session.transport.updateStream(maxBitrateMbps: maxBitrateMbps, updateBitrate: updateBitrate, fps: fps) else {
@@ -258,7 +260,12 @@ final class MediaEngine {
                 }
                 try await session.waitUntilPrepared()
                 guard self.sessions[sessionID] === session else { return false }
-                try await session.capture.update(fps: fps, showCursor: showCursor)
+                try await session.capture.update(
+                    fps: fps,
+                    showCursor: showCursor,
+                    maxSize: maxCaptureSize,
+                    updateMaxSize: updateMaxSize
+                )
                 return true
             }
         }

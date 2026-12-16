@@ -267,6 +267,10 @@ struct RelayStatsPayload: Decodable {
     let rttMs: Double
     let peakRttMs: Double
     let counters: UDPRelayCountersPayload
+    let hostTransportBackend: String?
+    let hostEncoder: String?
+    let hostFecOverheadPct: Int?
+    let hostFecPacketsSent: UInt64?
 }
 
 struct SessionStateEvent: Codable, Equatable {
@@ -296,6 +300,10 @@ struct SessionStats: Codable, Equatable {
     let nackCount: UInt64
     let pliCount: UInt64
     let jitterBufferDelayMs: Double
+    let hostTransportBackend: String
+    let hostEncoder: String
+    let hostFecOverheadPct: Int
+    let hostFecPacketsSent: UInt64
 
     init(
         codec: String,
@@ -313,7 +321,11 @@ struct SessionStats: Codable, Equatable {
         connState: String,
         nackCount: UInt64 = 0,
         pliCount: UInt64 = 0,
-        jitterBufferDelayMs: Double = 0
+        jitterBufferDelayMs: Double = 0,
+        hostTransportBackend: String = "",
+        hostEncoder: String = "",
+        hostFecOverheadPct: Int = 0,
+        hostFecPacketsSent: UInt64 = 0
     ) {
         self.codec = codec
         self.fps = fps
@@ -331,6 +343,10 @@ struct SessionStats: Codable, Equatable {
         self.nackCount = nackCount
         self.pliCount = pliCount
         self.jitterBufferDelayMs = jitterBufferDelayMs
+        self.hostTransportBackend = hostTransportBackend
+        self.hostEncoder = hostEncoder
+        self.hostFecOverheadPct = hostFecOverheadPct
+        self.hostFecPacketsSent = hostFecPacketsSent
     }
 
     static let empty = SessionStats(

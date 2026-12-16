@@ -284,3 +284,91 @@ func TestRelaySessionRenegotiateIceRestartAndFallback(t *testing.T) {
 		t.Fatalf("expected [/renegotiate, /audio] fallback sequence, got %v", gotPaths)
 	}
 }
+
+func TestRelaySessionLiveResolutionUpgradeAndHostStats(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	modernHost := true
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/sessions/sess-live/stream":
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			bodies = append(bodies, body)
+			isModern := modernHost
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			if isModern {
+				_, _ = w.Write([]byte(`{"resolutionUpdated":true}`))
+			} else {
+				_, _ = w.Write([]byte(`{}`))
+			}
+		case "/api/sessions/sess-live/stats":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"transportBackend":"tailcore","encoderImplementation":"VideoToolbox HEVC","fecOverheadPct":14,"fecPacketsSent":210}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	node := NewNode(NodeCallbacks{})
+	rs := NewRelaySession(node, RelayCallbacks{})
+	rs.mu.Lock()
+	rs.hostBaseURL = srv.URL
+	rs.sessionID = "sess-live"
+	rs.autoResolution = true
+	rs.userFPS = 60
+	rs.userMaxWidth = 3840
+	rs.userMaxHeight = 2160
+	rs.appliedBitrateMbps = 0
+	rs.appliedFPS = 60
+	rs.appliedMaxWidth = 3840
+	rs.appliedMaxHeight = 2160
+	rs.httpClientOverride = srv.Client()
+	rs.mu.Unlock()
+
+	// 1) Modern host: sustained overseas DERP downgrades resolution live to 1280x720@30fps without reconnect.
+	resDown, err := rs.applyRelayThrottleWithOptions("sustained-relay", 240.0, true)
+	if err != nil || !resDown {
+		t.Fatalf("expected live relay resize on modern host, got resDown=%v err=%v", resDown, err)
+	}
+	mu.Lock()
+	b0 := bodies[len(bodies)-1]
+	mu.Unlock()
+	if b0["maxWidth"] != float64(1280) || b0["maxHeight"] != float64(720) || b0["maxBitrateMbps"] != float64(2) {
+		t.Fatalf("unexpected live relay downgrade payload: %#v", b0)
+	}
+
+	// 2) Modern host: upgrade back to LAN Direct P2P (4ms, en0) lifts resolution live back to 3840x2160@60fps.
+	SetDefaultInterface("en0")
+	capLAN, resUp, err := rs.restoreDirectStreamProfileWithOptions(4.0, "direct-live-upgrade", true)
+	if err != nil || !resUp || capLAN != 0 {
+		t.Fatalf("expected live direct resize to uncapped 4K, got cap=%d resUp=%v err=%v", capLAN, resUp, err)
+	}
+	mu.Lock()
+	b1 := bodies[len(bodies)-1]
+	mu.Unlock()
+	if b1["maxWidth"] != float64(3840) || b1["maxHeight"] != float64(2160) || b1["maxBitrateMbps"] != nil {
+		t.Fatalf("unexpected live direct upgrade payload: %#v", b1)
+	}
+
+	// 3) Legacy host returning `{}` must report resUpdated=false so iOS falls back to reconnect.
+	mu.Lock()
+	modernHost = false
+	mu.Unlock()
+	resLegacy, err := rs.applyRelayThrottleWithOptions("legacy-relay", 60.0, true)
+	if err != nil || resLegacy {
+		t.Fatalf("expected resUpdated=false on legacy host, got resLegacy=%v err=%v", resLegacy, err)
+	}
+
+	// 4) Host /stats polling populates transportBackend + FEC telemetry into RelayStats.
+	rs.pollHostStats(t.Context(), srv.URL)
+	st := rs.Stats()
+	if st.HostTransportBackend != "tailcore" || st.HostEncoder != "VideoToolbox HEVC" || st.HostFecOverheadPct != 14 || st.HostFecPacketsSent != 210 {
+		t.Fatalf("unexpected host telemetry in RelayStats: %+v", st)
+	}
+}

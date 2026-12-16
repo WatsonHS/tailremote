@@ -348,9 +348,9 @@ void tailcore_get_stats(const tailcore_session_t *s, tailcore_stats_t *out);
 
 ## 6. 渐进式实施路线与量化验收标准
 
-| 阶段 | 核心交付 | 关键验收指标 |
-| --- | --- | --- |
-| **Phase 1（当前执行）** | iOS 端淘汰 `pion/webrtc/v4`，迁移至 Google `libwebrtc` (`WebRTC.xcframework`) + `tsnet` 本机透明 UDP 转发桥 + VideoToolbox HEVC 自定义 `RTCVideoDecoder` | 5G + 代理常开直连 Win 4K60 HEVC & Mac 零卡死、零花屏；采集真实 `packetsLost / nackCount / pliCount / jitterBufferDelay` 基线数据 |
-| **Phase 2A（Rust 核 Mode 1）** | 落地 `tailcore-proto / bwe / fec / webrtc / ffi / sim`；先接 macOS 跑通 `MediaTransportTests` 黑盒与弱网压测，再接 Windows RTX 4090 | 5G 模拟（RTT 15~90ms 抖动 + 2% 随机丢包 + 35Mbps 上行令牌桶）下：FEC 修复率 > 80%、PLI 次数较原 `tailrtc` 下降 > 70%、桌面浏览器 & iOS 双端兼容 |
-| **Phase 2B（控制面与边界增强）** | 会话中热更新码率/分辨率/FPS、iPhone Duo 折叠屏虚拟显示器比例自适应、双 DataChannel 真正解耦、ICE Restart 快速切网恢复 | 折叠↔展开与 Wi-Fi↔5G 切换自动恢复不断死，无需手改主机分辨率 |
-| **Phase 3（按需启用 Mode 2）** | 仅当 Mode 1 实测在突发连续丢包 / 4:4:4 清晰度 / 无缝漫游上仍不满足要求时，启用 `tailcore-native`（UDP + `reed-solomon-simd` + Connection ID 漫游） | 浏览器自动走 Mode 1，自研客户端自动协商 Mode 2，切网丢帧 < 100ms、支持 4:4:4/10-bit |
+| 阶段 | 状态 | 核心交付 | 关键验收指标 |
+| --- | --- | --- | --- |
+| **Phase 1** | ✅ 已完成 | iOS 端淘汰 `pion/webrtc/v4`，迁移至 Google `libwebrtc` (`WebRTC.xcframework`) + `tsnet` 本机透明 UDP 转发桥 + VideoToolbox HEVC 自定义 `RTCVideoDecoder` | 5G + 代理常开直连 Win 4K60 HEVC & Mac 零卡死、零花屏；iOS Go `-race` + Simulator E2E 自动化自测全绿 |
+| **Phase 2A（Rust 核 Mode 1）** | ✅ 已完成 | 落地 `tailcore-proto / bwe / fec / webrtc / ffi / sim`（零分叉 `str0m 0.26.0`）；接通 macOS（含 Release 版一键切换）与 Windows (`build.ps1 -TailCore`)；实现真实线级 RFC 2198 RED + RFC 5109 ULPFEC 与 RFC 3550 RR 丢包追踪 | `cargo test` 22/22 PASS；真 `libwebrtc` M158 `MediaTransportTests` 14/14 PASS（4% 丢包+80ms RTT 0 PLI；零 RTX 下 6/6 单包 0ms 字节级 FEC 修复）；`tailrtc/` 保持 100% 零改动 |
+| **Phase 2B（控制面与边界增强）** | ✅ 已完成（待真机压测） | 双 DataChannel 真正解耦（`mouse` 不可靠通道优先发送）；macOS/Windows/iOS 端到端会话内 ICE Restart（`/renegotiate` + 404 回退 `/audio`）；三端 `/stream` 零黑屏热调 `maxWidth`/`maxHeight` 与码率/FPS；iOS 诊断面板实时透出主机引擎与 FEC 统计 | `test12`（双 DC 隔离+热更新）& `test13`（会话内 ICE Restart）PASS；iOS 中转↔直连自动原地升降分辨率无黑屏重连 |
+| **Phase 3（按需启用 Mode 2）** | ⏸️ 按需待命 | 仅当 Mode 1 真机实测在突发连续丢包 / 4:4:4 清晰度 / 无缝漫游上仍不满足要求时，启用 `tailcore-native`（UDP + `reed-solomon-simd` + Connection ID 漫游） | 浏览器自动走 Mode 1，自研客户端自动协商 Mode 2，切网丢帧 < 100ms、支持 4:4:4/10-bit |

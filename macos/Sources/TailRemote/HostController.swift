@@ -337,6 +337,25 @@ final class HostController {
                     let updateBitrate = try JSONObject.optBool(body, "updateBitrate") == true
                     let fps = try JSONObject.optInt(body, "fps")
                     let showCursor = try JSONObject.optBool(body, "showCursor")
+                    let updateMaxSize = body["maxWidth"] != nil || body["maxHeight"] != nil
+                    var maxCaptureSize: (width: Int, height: Int)?
+                    if updateMaxSize {
+                        let rawMaxWidth = try JSONObject.optInt(body, "maxWidth")
+                        let rawMaxHeight = try JSONObject.optInt(body, "maxHeight")
+                        if let mw = rawMaxWidth, let mh = rawMaxHeight {
+                            if mw == 0 && mh == 0 {
+                                maxCaptureSize = nil
+                            } else if mw >= 320 && mh >= 320 && mw <= 16384 && mh <= 16384 {
+                                maxCaptureSize = (width: mw, height: mh)
+                            } else {
+                                throw PlatformError("Invalid maxWidth/maxHeight.", status: 400)
+                            }
+                        } else if rawMaxWidth == nil && rawMaxHeight == nil {
+                            maxCaptureSize = nil
+                        } else {
+                            throw PlatformError("Provide both maxWidth and maxHeight.", status: 400)
+                        }
+                    }
                     if let fps, !Self.supportedFrameRates.contains(fps) {
                         throw PlatformError("Unsupported frame rate.", status: 400)
                     }
@@ -350,11 +369,16 @@ final class HostController {
                     } else {
                         ok = try await media.updateStream(
                             sessionID: sessionID, maxBitrateMbps: maxBitrateMbps,
-                            updateBitrate: updateBitrate, fps: fps, showCursor: showCursor
+                            updateBitrate: updateBitrate, fps: fps, showCursor: showCursor,
+                            maxCaptureSize: maxCaptureSize, updateMaxSize: updateMaxSize
                         )
                     }
                     guard ok else { throw PlatformError("Session closed.", status: 404) }
-                    response = [:] as [String: String]
+                    if updateMaxSize && targetDisplay == nil {
+                        response = ["resolutionUpdated": true]
+                    } else {
+                        response = [:] as [String: String]
+                    }
                 } else {
                     throw PlatformError("Unknown endpoint.", status: 404)
                 }

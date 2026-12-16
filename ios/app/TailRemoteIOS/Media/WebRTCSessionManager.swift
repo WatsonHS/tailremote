@@ -493,12 +493,28 @@ final class WebRTCSessionManager: NSObject, RTCPeerConnectionDelegate, RTCDataCh
         var jitterEmittedCount: UInt64 = 0
         var codecMime: String = ""
 
+        var bestVideoBytes: UInt64 = 0
+        var bestVideoFrames: UInt64 = 0
+        var foundVideoStat = false
+
         for stat in report.statistics.values where stat.type == "inbound-rtp" {
             let kind = (stat.values["kind"] as? String) ?? (stat.values["mediaType"] as? String)
             guard kind == "video" else { continue }
+            // Skip unsignaled ssrc=0 TWCC allocation probe streams emitted by str0m/tailcore.
+            let ssrc = Self.uint64Value(stat.values["ssrc"])
+            if ssrc == 0 { continue }
 
-            bytesReceived = Self.uint64Value(stat.values["bytesReceived"])
-            framesDecoded = Self.uint64Value(stat.values["framesDecoded"])
+            let candBytes = Self.uint64Value(stat.values["bytesReceived"])
+            let candFrames = Self.uint64Value(stat.values["framesDecoded"])
+            if foundVideoStat && candBytes < bestVideoBytes && candFrames <= bestVideoFrames {
+                continue
+            }
+            foundVideoStat = true
+            bestVideoBytes = candBytes
+            bestVideoFrames = candFrames
+
+            bytesReceived = candBytes
+            framesDecoded = candFrames
             keyFramesDecoded = Self.uint64Value(stat.values["keyFramesDecoded"])
             let rawLost = Self.int64Value(stat.values["packetsLost"])
             packetsLost = rawLost > 0 ? UInt64(rawLost) : 0
@@ -517,7 +533,6 @@ final class WebRTCSessionManager: NSObject, RTCPeerConnectionDelegate, RTCDataCh
                let mime = report.statistics[codecId]?.values["mimeType"] as? String {
                 codecMime = mime
             }
-            break
         }
 
         let now = Date().timeIntervalSinceReferenceDate
@@ -608,7 +623,11 @@ final class WebRTCSessionManager: NSObject, RTCPeerConnectionDelegate, RTCDataCh
             connState: Self.connStateString(peer.connectionState),
             nackCount: nackCount,
             pliCount: pliCount,
-            jitterBufferDelayMs: jbDelayMs
+            jitterBufferDelayMs: jbDelayMs,
+            hostTransportBackend: relayStats?.hostTransportBackend ?? "",
+            hostEncoder: relayStats?.hostEncoder ?? "",
+            hostFecOverheadPct: relayStats?.hostFecOverheadPct ?? 0,
+            hostFecPacketsSent: relayStats?.hostFecPacketsSent ?? 0
         )
 
         if tickCount % 5 == 0 && stats.connState == "connected" {

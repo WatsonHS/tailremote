@@ -606,6 +606,12 @@ final class TailBridgeClient: ObservableObject {
                 DebugLogStore.shared.write("[ctrl] path-degraded-to-relay")
                 self.linkStatusToast = "已切换蜂窝/中转，自动降码率并尝试 5G P2P 打洞..."
                 self.webrtcSession.requestKeyframe()
+            } else if type == "path-live-resized" {
+                let rtt = (obj["rttMs"] as? Double) ?? 0
+                NSLog("[TailRemoteIOS] control event: path-live-resized (rtt=%.0fms)", rtt)
+                DebugLogStore.shared.write(String(format: "[ctrl] path-live-resized rtt=%.0fms", rtt))
+                self.linkStatusToast = "持续中转中，已无缝下调分辨率以保持流畅"
+                self.webrtcSession.requestKeyframe()
             } else if type == "path-sustained-relay" {
                 let rtt = (obj["rttMs"] as? Double) ?? 0
                 NSLog("[TailRemoteIOS] control event: path-sustained-relay (rtt=%.0fms)", rtt)
@@ -613,12 +619,14 @@ final class TailBridgeClient: ObservableObject {
                 self.pathSustainedRelayDowngradeCount += 1
             } else if type == "path-restored-direct" {
                 let rtt = (obj["rttMs"] as? Double) ?? 0
-                NSLog("[TailRemoteIOS] control event: path-restored-direct (rtt=%.0fms)", rtt)
-                DebugLogStore.shared.write(String(format: "[ctrl] path-restored-direct rtt=%.0fms", rtt))
+                let resUpdated = (obj["resolutionUpdated"] as? Bool) ?? false
+                NSLog("[TailRemoteIOS] control event: path-restored-direct (rtt=%.0fms, resUpdated=%@)", rtt, resUpdated ? "Y" : "N")
+                DebugLogStore.shared.write(String(format: "[ctrl] path-restored-direct rtt=%.0fms resUpdated=%@", rtt, resUpdated ? "Y" : "N"))
+                let upgradeText = resUpdated ? "无缝升至高清画质" : "恢复高码率画质"
                 if rtt > 0 {
-                    self.linkStatusToast = "已恢复 P2P 直连（\(Int(rtt.rounded()))ms），恢复高码率画质"
+                    self.linkStatusToast = "已恢复 P2P 直连（\(Int(rtt.rounded()))ms），\(upgradeText)"
                 } else {
-                    self.linkStatusToast = "已恢复 P2P 直连，恢复高码率画质"
+                    self.linkStatusToast = "已恢复 P2P 直连，\(upgradeText)"
                 }
                 self.webrtcSession.requestKeyframe()
             }

@@ -65,4 +65,22 @@ final class HEVCLimitsTests: XCTestCase {
         XCTAssertEqual(uncapped.0, 5120)
         XCTAssertEqual(uncapped.1, 2880)
     }
+
+    func testFittedPixelSizeRelayToDirectLiveTransitions() {
+        let level52 = CaptureLimits.hevcLevels[156]!
+        // High-RTT overseas DERP relay cap (1280x720@30fps) on a 4K display
+        let relay720 = MediaCapture.fittedPixelSize(width: 3840, height: 2160, fps: 30, limits: level52, maxSize: (1280, 720))
+        XCTAssertEqual(relay720.0, 1280)
+        XCTAssertEqual(relay720.1, 720)
+
+        // 5G Direct P2P cap (1920x1200@60fps) on a 4K 16:9 display preserves 16:9
+        let direct5G = MediaCapture.fittedPixelSize(width: 3840, height: 2160, fps: 60, limits: level52, maxSize: (1920, 1200))
+        XCTAssertEqual(direct5G.0, 1920)
+        XCTAssertEqual(direct5G.1, 1080)
+
+        // LAN Direct P2P uncapped restores full 4K60
+        let directLAN = MediaCapture.fittedPixelSize(width: 3840, height: 2160, fps: 60, limits: level52, maxSize: nil)
+        XCTAssertEqual(directLAN.0, 3840)
+        XCTAssertEqual(directLAN.1, 2160)
+    }
 }

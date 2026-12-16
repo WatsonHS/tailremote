@@ -938,6 +938,18 @@ struct ConnectionDiagnosticsSheet: View {
 
                 Section("视频流实时指标（libwebrtc）") {
                     LabeledContent("当前编码", value: stats.codec.isEmpty ? "-" : stats.codec)
+                    if !stats.hostTransportBackend.isEmpty {
+                        let backendLabel = stats.hostTransportBackend == "tailcore"
+                            ? "tailcore (Rust)"
+                            : stats.hostTransportBackend
+                        LabeledContent("主机媒体引擎", value: stats.hostEncoder.isEmpty ? backendLabel : "\(backendLabel) · \(stats.hostEncoder)")
+                    }
+                    if stats.hostTransportBackend == "tailcore" || stats.hostFecPacketsSent > 0 || stats.hostFecOverheadPct > 0 {
+                        let fecLabel = stats.hostFecOverheadPct > 0 || stats.hostFecPacketsSent > 0
+                            ? "\(stats.hostFecOverheadPct)% 冗余 · 已发 \(stats.hostFecPacketsSent) 包"
+                            : "待机（0% · 局域网零开销）"
+                        LabeledContent("FEC 前向纠错", value: fecLabel)
+                    }
                     if videoSize.width > 0 && videoSize.height > 0 {
                         LabeledContent("实际分辨率", value: "\(Int(videoSize.width)) × \(Int(videoSize.height))")
                     }

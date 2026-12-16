@@ -437,7 +437,8 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     @MainActor
-    func update(fps: Int? = nil, showCursor: Bool? = nil) async throws {
+    func update(fps: Int? = nil, showCursor: Bool? = nil,
+                maxSize: (width: Int, height: Int)? = nil, updateMaxSize: Bool = false) async throws {
         if let fps {
             self.fps = fps
             queue.sync {
@@ -448,15 +449,29 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         if let showCursor {
             self.showCursor = showCursor
         }
+        if updateMaxSize {
+            self.maxSize = maxSize
+        }
         guard let stream, let config else { return }
-        if let fps {
+        var sizeChanged = false
+        if fps != nil || updateMaxSize {
+            let prevWidth = config.width
+            let prevHeight = config.height
             applyFittedSize(to: config)
+            sizeChanged = (config.width != prevWidth || config.height != prevHeight)
+        }
+        if let fps {
             config.minimumFrameInterval = Self.minimumFrameInterval(for: fps)
         }
         if let showCursor {
             config.showsCursor = showCursor
         }
         try await stream.updateConfiguration(config)
+        if sizeChanged {
+            queue.sync {
+                self.forceNextKeyframe = true
+            }
+        }
     }
 
     func pushCapturedFrame(_ image: CVPixelBuffer, timestampNs: Int64, forceKeyFrame: Bool = false) {

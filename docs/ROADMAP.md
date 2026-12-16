@@ -43,7 +43,7 @@
 
 ## 3. 分阶段改造计划
 
-### Phase 1（当前优先）：方案 A —— iOS 端替换为 Google 官方 `libwebrtc`（保持零系统 VPN）
+### Phase 1（✅ 已完成）：方案 A —— iOS 端替换为 Google 官方 `libwebrtc`（保持零系统 VPN）
 
 **核心目标**：彻底淘汰 Go `pion/webrtc/v4` 与手写视频接收管线，用 **Google 官方 C++ `libwebrtc`（`WebRTC.xcframework`）** 接管所有 WebRTC 媒体与拥塞控制，`tsnet` 退居纯粹的「应用内 Tailscale 隧道 + 本机透明 UDP 转发器」。
 
@@ -92,25 +92,23 @@
 
 ---
 
-### Phase 2：Fork 服务端改造（`tailrtc/` + `windows/` + `macos/`）
+### Phase 2（✅ 2A/2B 核心完成，采用「壳留原生、核换 Rust」`tailcore/` 方案）
 
-当 iOS 端稳定跑在 Google `libwebrtc` 上之后，开始针对 `tailremote` 服务端（重点是 `tailrtc/` 与 `windows/`）做深水区优化，目标是把 5G 移动网络的体感流畅度拉齐 **Moonlight / UU 远程**：
+为保持 `tailrtc/` 100% 零改动、便于无冲突合并上游更新，服务端深度传输改造已落地为独立 Rust 工作区 `tailcore/`（详见 [`docs/DESIGN_TAILCORE_RS.md`](DESIGN_TAILCORE_RS.md)），并与 macOS / Windows / iOS 端到端打通：
 
-1. **在 `tailrtc/` 中加入 FEC 前向纠错（最高优先级）**
-   - **协议选择**：标准 WebRTC **ULPFEC + RED** 或 **FlexFEC-03**（Google `libwebrtc` 与 Chrome/Safari 原生内置解码支持，客户端几乎零额外代码）。
-   - **动态冗余策略**：
-     - 局域网无丢包（RTT < 12ms 且 0% loss）：FEC 冗余 = `0%`（零带宽浪费）；
-     - 5G / 公网轻中度丢包或高抖动（RTT 抖动 > 20ms 或检测到 NACK）：动态开启 `10% ~ 25%` 异或/Reed-Solomon 冗余包，优先保护关键帧与运动帧；
-     - 结合已有 NACK+RTX 形成 **FEC（0ms 即时修复随机丢包）+ RTX（兜底突发连续丢包）** 双保险。
-2. **面向国内家宽上行与 5G 抖动的 Pacer & BWE 调优（`tailrtc/src/bwe.c`、`tailrtc_media.c`）**
-   - 优化无过载状态下 `pacing_bps = 2.5 × target_bps` 的突发倍数与 `max_burst_bytes`，避免 4K 动画/关键帧瞬间冲爆国内家庭宽带 30~50 Mbps 上行令牌桶限速器；
-   - 针对 5G NR TDD 周期抖动优化延迟梯度（Trendline）阈值，减少 BWE 误判过载导致码率剧烈震荡；
-   - 支持会话中动态更新 `maxBitrateMbps` / 分辨率而无需断线重连（适配手机在 Wi-Fi 与 5G 之间热切换）。
-3. **iPhone Duo 专属显示与编码增强（`windows/` & `macos/`）**
-   - 探索按客户端上报屏幕比例/物理像素自动匹配虚拟显示器分辨率（如 iPhone Duo 展开态比例 & 120Hz），消除上下黑边并减少无效像素编码带宽；
-   - 优化关键帧大小限制（IDR 峰值平滑 / 分片发送 / 可选 Intra-Refresh），防止单个 300KB 4K IDR 帧瞬间打满链路。
-4. **网络穿透与中继增强（按需）**
-   - 调研并按需补充：更激进的直连保活与切换策略、可选自定义中继 / 自建 DERP 节点的低延迟配置指引。
+1. **线级 RFC 2198 RED + RFC 5109 ULPFEC 前向纠错（✅ 已完成）**
+   - 在 `tailcore-fec` + `tailcore-webrtc` 中零分叉 `str0m 0.26.0` 实现标准 WebRTC RED + ULPFEC（Google `libwebrtc`、Chrome/Safari 原生解码兼容）；
+   - **动态冗余策略**：局域网无丢包自动保持 `0%` 零开销，弱网依据精确 RFC 3550 RTCP RR 丢包增量自适应开启 `10% ~ 30%` 冗余，已通过真实 `libwebrtc` M158 零 RTX 6/6 单包 0ms 字节级恢复验证（`test14`）。
+2. **面向国内家宽上行与 5G 抖动的 Pacer & BWE 调优（✅ 已完成）**
+   - `tailcore-bwe` 落地 5G 抖动容忍趋势过滤、平滑令牌桶 Pacer 与 IDR 峰值限流，通过 `test06`（20→2→10 Mbps 阶梯限速）与 `test08`（空闲抖动防 BWE 塌陷）验证。
+3. **控制面无缝切网与热调分辨率（✅ 已完成）**
+   - 双 DataChannel 解耦（`mouse` 不可靠无序通道优先发送，不被大剪贴板阻塞，`test12` 验证）；
+   - macOS / Windows / iOS 全链路会话内 ICE Restart（`POST /api/sessions/{id}/renegotiate` + 自动兼容旧主机回退 `/audio`，`test13` 验证）；
+   - macOS / Windows / iOS 三端 `/api/sessions/{id}/stream` 支持会话内热调 `maxWidth`/`maxHeight` + 码率/FPS，DERP 中转 ↔ P2P 直连原地升级画质免黑屏重连；
+   - macOS（含 Release 版）与 Windows `/stats` 透出 `transportBackend`、`fecOverheadPct`、`fecPacketsSent`，iOS 诊断面板实时可见。
+4. **后续待按需增强（真机压测驱动）**
+   - iPhone Duo 折叠↔展开态自动匹配 Windows VDD / macOS 虚拟显示器比例；
+   - 若真机 5G 压测发现突发连续丢包仍需加强，按需开启 Phase 3 `tailcore-native`（Mode 2）。
 
 ---
 

@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace tv {
 struct Rtc {
@@ -38,10 +39,13 @@ struct SessionDiag {
     std::string capture;
     std::string colorConvert;
     std::string error;
+    std::string transportBackend;
     int width = 0;
     int height = 0;
     int fps = 0;
     int framesEncoded = 0;
+    int fecOverheadPct = 0;
+    uint64_t fecPacketsSent = 0;
     uint64_t connectedAtMs = 0;
 };
 
@@ -56,7 +60,8 @@ public:
 #endif
 
     bool updateStream(std::optional<int> fps, std::optional<int> maxBitrate,
-                      std::optional<bool> showCursor = std::nullopt, std::string* err = nullptr);
+                      std::optional<bool> showCursor = std::nullopt, std::string* err = nullptr,
+                      std::optional<std::pair<int, int>> maxSize = std::nullopt);
     bool switchDisplay(Display display, std::optional<int> fps, std::optional<int> maxBitrate,
                        std::optional<bool> showCursor = std::nullopt,
                        std::optional<std::string> expectedDisplayId = std::nullopt);

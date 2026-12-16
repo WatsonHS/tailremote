@@ -261,7 +261,34 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
                 cap = v;
             }
             if (body["showCursor"].isBool()) showCursor = body.boolean("showCursor");
-            if (!session->updateStream(fps, cap, showCursor, &parseErr)) return replyError(res, parseErr, 400);
+            std::optional<std::pair<int, int>> maxSize;
+            const bool hasMaxWidth = body.contains("maxWidth");
+            const bool hasMaxHeight = body.contains("maxHeight");
+            if (hasMaxWidth || hasMaxHeight) {
+                const auto mwVal = body["maxWidth"];
+                const auto mhVal = body["maxHeight"];
+                if (mwVal.isNull() && mhVal.isNull()) {
+                    maxSize = std::make_pair(0, 0);
+                } else if (mwVal.isInt() && mhVal.isInt()) {
+                    const int64_t mw = mwVal.i64();
+                    const int64_t mh = mhVal.i64();
+                    if (mw == 0 && mh == 0) {
+                        maxSize = std::make_pair(0, 0);
+                    } else if (mw >= 320 && mh >= 320 && mw <= 16384 && mh <= 16384) {
+                        maxSize = std::make_pair(static_cast<int>(mw), static_cast<int>(mh));
+                    } else {
+                        return replyError(res, "Invalid maxWidth/maxHeight", 400);
+                    }
+                } else {
+                    return replyError(res, "Provide both maxWidth and maxHeight", 400);
+                }
+            }
+            if (!session->updateStream(fps, cap, showCursor, &parseErr, maxSize)) return replyError(res, parseErr, 400);
+            if (maxSize) {
+                auto outDoc = MutJsonDoc::object();
+                outDoc.root().set("resolutionUpdated", true);
+                return reply(res, outDoc);
+            }
             return replyEmpty(res);
         }
         if (r.method == "POST" && r.path.ends_with("/display")) {
@@ -316,6 +343,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
             outDoc.root().set("sdp", sdp);
             return reply(res, outDoc);
         }
+        const auto diag = session->diagnostics();
         auto& s = *session->stats;
         std::lock_guard lock(s.mutex);
         auto doc = MutJsonDoc::object();
@@ -329,6 +357,11 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
                   .set("captureFps", s.captureFps.load())
                   .set("totalEncodeTime", s.seconds)
                   .set("error", s.error);
+        if (!diag.transportBackend.empty()) {
+            doc.root().set("transportBackend", diag.transportBackend)
+                      .set("fecOverheadPct", diag.fecOverheadPct)
+                      .set("fecPacketsSent", diag.fecPacketsSent);
+        }
         if (!networkPath.empty()) doc.root().set("networkPath", networkPath);
         reply(res, doc);
     };

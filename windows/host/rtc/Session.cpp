@@ -500,7 +500,8 @@ void Session::configureStream(int fps, int cap) {
     stats->maxBitrate = cap;
 }
 
-bool Session::updateStream(std::optional<int> fps, std::optional<int> cap, std::optional<bool> showCursor, std::string* err) {
+bool Session::updateStream(std::optional<int> fps, std::optional<int> cap, std::optional<bool> showCursor,
+                           std::string* err, std::optional<std::pair<int, int>> maxSize) {
     std::lock_guard lock(negotiation_);
     if (!rateConfigured_) {
         if (err) *err = "Stream is not ready";
@@ -508,7 +509,26 @@ bool Session::updateStream(std::optional<int> fps, std::optional<int> cap, std::
     }
     if (showCursor) stats->showCursor.store(*showCursor, std::memory_order_relaxed);
     const int nextFps = fps.value_or(fps_), nextCap = cap.value_or(maxBitrate_);
-    if (fps_ != nextFps || maxBitrate_ != nextCap) configureStream(nextFps, nextCap);
+    bool sizeChanged = false;
+    if (maxSize) {
+        const int nextW = std::max(0, maxSize->first);
+        const int nextH = std::max(0, maxSize->second);
+        if (fitPolicy_.maxWidth != nextW || fitPolicy_.maxHeight != nextH) {
+            fitPolicy_.maxWidth = nextW;
+            fitPolicy_.maxHeight = nextH;
+            sizeChanged = true;
+            std::lock_guard vlock(videoMutex_);
+            if (video_) video_->setMaxSize(nextW, nextH);
+        }
+    }
+    if (sizeChanged || fps_ != nextFps) {
+        const int nativeW = std::max(2, static_cast<int>(std::max<LONG>(0, display_.bounds.right - display_.bounds.left)));
+        const int nativeH = std::max(2, static_cast<int>(std::max<LONG>(0, display_.bounds.bottom - display_.bounds.top)));
+        const PixelSize fitted = fittedPixelSize(nativeW, nativeH, nextFps, fitPolicy_.limits,
+                                                 fitPolicy_.maxWidth, fitPolicy_.maxHeight);
+        startBitrate_ = std::clamp(int(double(fitted.width) * double(fitted.height) * nextFps * 0.06), 1500000, 16000000);
+    }
+    if (fps_ != nextFps || maxBitrate_ != nextCap || sizeChanged) configureStream(nextFps, nextCap);
     return true;
 }
 
@@ -612,8 +632,11 @@ SessionDiag Session::diagnostics() const {
         d.iceState = "closed";
     } else if (transport_) {
 #ifdef TAILREMOTE_USE_TAILCORE_RS
+        d.transportBackend = "tailcore";
         tailcore_stats_t st{};
         tailcore_get_stats(transport_, &st);
+        d.fecOverheadPct = static_cast<int>(st.fec_overhead_pct);
+        d.fecPacketsSent = st.fec_packets_sent;
         if (st.connected) {
             d.connectionState = "connected";
             d.iceState = "connected";
@@ -625,6 +648,7 @@ SessionDiag Session::diagnostics() const {
             d.iceState = "new";
         }
 #else
+        d.transportBackend = "tailrtc";
         tailrtc_stats_t st{};
         tailrtc_get_stats(transport_, &st);
         if (st.connected) {

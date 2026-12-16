@@ -48,14 +48,18 @@ type NegotiateResponse struct {
 
 // RelayStats exposes live Tailscale path + transparent UDP relay counters for Swift stats merging.
 type RelayStats struct {
-	Active      bool             `json:"active"`
-	SessionID   string           `json:"sessionID,omitempty"`
-	Direct      bool             `json:"direct"`
-	NetworkPath string           `json:"networkPath"`
-	Endpoint    string           `json:"endpoint,omitempty"`
-	RTTMs       float64          `json:"rttMs"`
-	PeakRTTMs   float64          `json:"peakRttMs"`
-	Counters    UDPRelayCounters `json:"counters"`
+	Active               bool             `json:"active"`
+	SessionID            string           `json:"sessionID,omitempty"`
+	Direct               bool             `json:"direct"`
+	NetworkPath          string           `json:"networkPath"`
+	Endpoint             string           `json:"endpoint,omitempty"`
+	RTTMs                float64          `json:"rttMs"`
+	PeakRTTMs            float64          `json:"peakRttMs"`
+	Counters             UDPRelayCounters `json:"counters"`
+	HostTransportBackend string           `json:"hostTransportBackend,omitempty"`
+	HostEncoder          string           `json:"hostEncoder,omitempty"`
+	HostFecOverheadPct   int              `json:"hostFecOverheadPct,omitempty"`
+	HostFecPacketsSent   uint64           `json:"hostFecPacketsSent,omitempty"`
 }
 
 type RelayCallbacks struct {
@@ -80,6 +84,8 @@ type RelaySession struct {
 	sessionID           string
 	userMaxBitrateMbps  int
 	userFPS             int
+	userMaxWidth        int
+	userMaxHeight       int
 	autoResolution      bool
 	startedAtRelayRes   bool
 	throttledForRelay   bool
@@ -87,12 +93,18 @@ type RelaySession struct {
 	sentSustainedRelay  bool
 	appliedBitrateMbps  int // -1 = unset, 0 = uncapped, >0 = Mbps cap
 	appliedFPS          int
+	appliedMaxWidth     int
+	appliedMaxHeight    int
 	httpClientOverride  *http.Client // optional override for unit tests
 	probeTrigger        chan struct{}
 
-	pathMu     sync.Mutex
-	lastPath   *PeerPathInfo
-	rttHistory []rttSample
+	pathMu               sync.Mutex
+	lastPath             *PeerPathInfo
+	rttHistory           []rttSample
+	hostTransportBackend string
+	hostEncoder          string
+	hostFecOverheadPct   int
+	hostFecPacketsSent   uint64
 }
 
 func NewRelaySession(node *Node, cb RelayCallbacks) *RelaySession {
@@ -146,6 +158,8 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 
 	userFPS := normalizeSupportedFPS(reqCfg.FPS)
 	userMaxBitrate := reqCfg.MaxBitrateMbps
+	userMaxWidth := reqCfg.MaxWidth
+	userMaxHeight := reqCfg.MaxHeight
 	startedAtRelayRes := false
 	throttledForRelay := false
 
@@ -353,6 +367,8 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 	s.sessionID = answer.SessionID
 	s.userMaxBitrateMbps = userMaxBitrate
 	s.userFPS = userFPS
+	s.userMaxWidth = userMaxWidth
+	s.userMaxHeight = userMaxHeight
 	s.autoResolution = reqCfg.AutoResolution
 	s.startedAtRelayRes = startedAtRelayRes
 	s.throttledForRelay = throttledForRelay
@@ -360,11 +376,17 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 	s.sentSustainedRelay = false
 	s.appliedBitrateMbps = reqCfg.MaxBitrateMbps
 	s.appliedFPS = normalizeSupportedFPS(reqCfg.FPS)
+	s.appliedMaxWidth = reqCfg.MaxWidth
+	s.appliedMaxHeight = reqCfg.MaxHeight
 	s.mu.Unlock()
 
 	s.pathMu.Lock()
 	s.lastPath = initialPath
 	s.rttHistory = nil
+	s.hostTransportBackend = ""
+	s.hostEncoder = ""
+	s.hostFecOverheadPct = 0
+	s.hostFecPacketsSent = 0
 	if initialPath != nil && initialPath.RTTMs > 0 {
 		s.rttHistory = []rttSample{{at: time.Now(), rttMs: initialPath.RTTMs}}
 	}
@@ -589,21 +611,58 @@ func (s *RelaySession) OnPhysicalInterfaceSwitched(ifName string) {
 	}()
 }
 
+func clampTargetResolution(w, h, userW, userH int) (int, int) {
+	if userW > 0 && userW < w {
+		w = userW
+	}
+	if userH > 0 && userH < h {
+		h = userH
+	}
+	return w, h
+}
+
+func relayTargetResolution(rttMs float64, userW, userH int) (int, int) {
+	if rttMs >= 200.0 {
+		return clampTargetResolution(1280, 720, userW, userH)
+	}
+	return clampTargetResolution(1920, 1200, userW, userH)
+}
+
+func directTargetResolution(rttMs float64, onCellular bool, userW, userH int) (int, int) {
+	if onCellular || rttMs >= 25.0 {
+		return clampTargetResolution(1920, 1200, userW, userH)
+	}
+	if rttMs >= 12.0 {
+		return clampTargetResolution(2560, 1440, userW, userH)
+	}
+	return clampTargetResolution(3840, 2160, userW, userH)
+}
+
 // applyRelayThrottle dynamically lowers the active host stream based on DERP RTT
 // (2 Mbps for overseas >=200ms DERP, 4-5 Mbps for regional DERP, always 30 fps and
 // respecting any stricter user limit) without tearing down the WebRTC session.
 func (s *RelaySession) applyRelayThrottle(reason string, rttMs float64) error {
+	_, err := s.applyRelayThrottleWithOptions(reason, rttMs, false)
+	return err
+}
+
+func (s *RelaySession) applyRelayThrottleWithOptions(reason string, rttMs float64, includeResolution bool) (bool, error) {
 	s.mu.Lock()
 	baseURL := s.hostBaseURL
 	sid := s.sessionID
 	userCap := s.userMaxBitrateMbps
 	userFPS := s.userFPS
+	userMaxW := s.userMaxWidth
+	userMaxH := s.userMaxHeight
+	autoRes := s.autoResolution
 	alreadyAppliedCap := s.appliedBitrateMbps
 	alreadyAppliedFPS := s.appliedFPS
+	alreadyAppliedW := s.appliedMaxWidth
+	alreadyAppliedH := s.appliedMaxHeight
 	s.mu.Unlock()
 
 	if baseURL == "" || sid == "" {
-		return nil
+		return false, nil
 	}
 
 	targetCap := relayTargetBitrateMbps(rttMs)
@@ -614,18 +673,24 @@ func (s *RelaySession) applyRelayThrottle(reason string, rttMs float64) error {
 	if userFPS > 0 && userFPS < targetFPS {
 		targetFPS = normalizeSupportedFPS(userFPS)
 	}
+	targetW, targetH := 0, 0
+	if includeResolution && autoRes {
+		targetW, targetH = relayTargetResolution(rttMs, userMaxW, userMaxH)
+	}
 
-	if alreadyAppliedCap == targetCap && alreadyAppliedFPS == targetFPS {
+	resDiffers := targetW > 0 && targetH > 0 && (alreadyAppliedW != targetW || alreadyAppliedH != targetH)
+	if alreadyAppliedCap == targetCap && alreadyAppliedFPS == targetFPS && !resDiffers {
 		s.mu.Lock()
 		s.throttledForRelay = true
 		s.mu.Unlock()
-		return nil
+		return targetW > 0 && targetH > 0, nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	if err := s.postStreamUpdate(ctx, baseURL, sid, targetCap, targetFPS); err != nil {
-		return err
+	resUpdated, err := s.postStreamUpdate(ctx, baseURL, sid, targetCap, targetFPS, targetW, targetH)
+	if err != nil {
+		return false, err
 	}
 
 	s.mu.Lock()
@@ -633,27 +698,47 @@ func (s *RelaySession) applyRelayThrottle(reason string, rttMs float64) error {
 		s.throttledForRelay = true
 		s.appliedBitrateMbps = targetCap
 		s.appliedFPS = targetFPS
+		if resUpdated && targetW > 0 && targetH > 0 {
+			s.appliedMaxWidth = targetW
+			s.appliedMaxHeight = targetH
+			s.startedAtRelayRes = true
+		}
 	}
 	s.mu.Unlock()
 
-	s.logf("[session] live stream throttled (%s, rtt=%.0fms) -> cap=%dMbps fps=%d", reason, rttMs, targetCap, targetFPS)
-	return nil
+	if resUpdated && targetW > 0 && targetH > 0 {
+		s.logf("[session] live stream throttled+resized (%s, rtt=%.0fms) -> %dx%d cap=%dMbps fps=%d",
+			reason, rttMs, targetW, targetH, targetCap, targetFPS)
+	} else {
+		s.logf("[session] live stream throttled (%s, rtt=%.0fms) -> cap=%dMbps fps=%d", reason, rttMs, targetCap, targetFPS)
+	}
+	return resUpdated, nil
 }
 
 // restoreDirectStreamProfile lifts relay throttling live via POST /api/sessions/<id>/stream
 // once Direct P2P is established (20 Mbps cap for WAN/5G Direct >=12ms, uncapped for LAN).
 func (s *RelaySession) restoreDirectStreamProfile(rttMs float64, reason string) (int, error) {
+	capMbps, _, err := s.restoreDirectStreamProfileWithOptions(rttMs, reason, false)
+	return capMbps, err
+}
+
+func (s *RelaySession) restoreDirectStreamProfileWithOptions(rttMs float64, reason string, includeResolution bool) (int, bool, error) {
 	s.mu.Lock()
 	baseURL := s.hostBaseURL
 	sid := s.sessionID
 	userCap := s.userMaxBitrateMbps
 	userFPS := s.userFPS
+	userMaxW := s.userMaxWidth
+	userMaxH := s.userMaxHeight
+	autoRes := s.autoResolution
 	alreadyAppliedCap := s.appliedBitrateMbps
 	alreadyAppliedFPS := s.appliedFPS
+	alreadyAppliedW := s.appliedMaxWidth
+	alreadyAppliedH := s.appliedMaxHeight
 	s.mu.Unlock()
 
 	if baseURL == "" || sid == "" {
-		return 0, nil
+		return 0, false, nil
 	}
 
 	targetCap := userCap // 0 means uncapped (null in JSON)
@@ -666,18 +751,27 @@ func (s *RelaySession) restoreDirectStreamProfile(rttMs float64, reason string) 
 	if targetFPS <= 0 {
 		targetFPS = 60
 	}
+	targetW, targetH := 0, 0
+	if includeResolution && autoRes {
+		targetW, targetH = directTargetResolution(rttMs, onCellular, userMaxW, userMaxH)
+	}
 
-	if alreadyAppliedCap == targetCap && alreadyAppliedFPS == targetFPS {
+	resDiffers := targetW > 0 && targetH > 0 && (alreadyAppliedW != targetW || alreadyAppliedH != targetH)
+	if alreadyAppliedCap == targetCap && alreadyAppliedFPS == targetFPS && !resDiffers {
 		s.mu.Lock()
 		s.throttledForRelay = false
+		if targetW > 0 && targetH > 0 {
+			s.startedAtRelayRes = false
+		}
 		s.mu.Unlock()
-		return targetCap, nil
+		return targetCap, targetW > 0 && targetH > 0, nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	if err := s.postStreamUpdate(ctx, baseURL, sid, targetCap, targetFPS); err != nil {
-		return 0, err
+	resUpdated, err := s.postStreamUpdate(ctx, baseURL, sid, targetCap, targetFPS, targetW, targetH)
+	if err != nil {
+		return 0, false, err
 	}
 
 	s.mu.Lock()
@@ -685,14 +779,24 @@ func (s *RelaySession) restoreDirectStreamProfile(rttMs float64, reason string) 
 		s.throttledForRelay = false
 		s.appliedBitrateMbps = targetCap
 		s.appliedFPS = targetFPS
+		if resUpdated && targetW > 0 && targetH > 0 {
+			s.appliedMaxWidth = targetW
+			s.appliedMaxHeight = targetH
+			s.startedAtRelayRes = false
+		}
 	}
 	s.mu.Unlock()
 
-	s.logf("[session] live stream restored (%s, rtt=%.0fms) -> cap=%dMbps fps=%d", reason, rttMs, targetCap, targetFPS)
-	return targetCap, nil
+	if resUpdated && targetW > 0 && targetH > 0 {
+		s.logf("[session] live stream restored+resized (%s, rtt=%.0fms) -> %dx%d cap=%dMbps fps=%d",
+			reason, rttMs, targetW, targetH, targetCap, targetFPS)
+	} else {
+		s.logf("[session] live stream restored (%s, rtt=%.0fms) -> cap=%dMbps fps=%d", reason, rttMs, targetCap, targetFPS)
+	}
+	return targetCap, resUpdated, nil
 }
 
-func (s *RelaySession) postStreamUpdate(ctx context.Context, baseURL, sessionID string, maxBitrateMbps int, fps int) error {
+func (s *RelaySession) postStreamUpdate(ctx context.Context, baseURL, sessionID string, maxBitrateMbps int, fps int, maxWidth int, maxHeight int) (bool, error) {
 	s.mu.Lock()
 	client := s.httpClientOverride
 	s.mu.Unlock()
@@ -700,7 +804,7 @@ func (s *RelaySession) postStreamUpdate(ctx context.Context, baseURL, sessionID 
 		var err error
 		client, err = s.node.HTTPClient(false)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 
@@ -713,28 +817,91 @@ func (s *RelaySession) postStreamUpdate(ctx context.Context, baseURL, sessionID 
 	} else {
 		body["maxBitrateMbps"] = nil
 	}
+	if maxWidth > 0 && maxHeight > 0 {
+		body["maxWidth"] = maxWidth
+		body["maxHeight"] = maxHeight
+	}
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/sessions/"+sessionID+"/stream", bytes.NewReader(raw))
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", baseURL)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("POST /stream HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return false, fmt.Errorf("POST /stream HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
 	}
-	return nil
+	var ack struct {
+		ResolutionUpdated bool `json:"resolutionUpdated"`
+	}
+	_ = json.Unmarshal(respBytes, &ack)
+	return ack.ResolutionUpdated, nil
+}
+
+func (s *RelaySession) pollHostStats(ctx context.Context, baseURL string) {
+	s.mu.Lock()
+	sid := s.sessionID
+	client := s.httpClientOverride
+	s.mu.Unlock()
+	if baseURL == "" || sid == "" {
+		return
+	}
+	if client == nil {
+		var err error
+		client, err = s.node.HTTPClient(false)
+		if err != nil {
+			return
+		}
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/api/sessions/"+sid+"/stats", nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Origin", baseURL)
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	if err != nil {
+		return
+	}
+	var hostStats struct {
+		TransportBackend      string `json:"transportBackend"`
+		EncoderImplementation string `json:"encoderImplementation"`
+		FecOverheadPct        int    `json:"fecOverheadPct"`
+		FecPacketsSent        uint64 `json:"fecPacketsSent"`
+	}
+	if json.Unmarshal(raw, &hostStats) != nil {
+		return
+	}
+	s.pathMu.Lock()
+	if hostStats.TransportBackend != "" {
+		s.hostTransportBackend = hostStats.TransportBackend
+	}
+	if hostStats.EncoderImplementation != "" {
+		s.hostEncoder = hostStats.EncoderImplementation
+	}
+	s.hostFecOverheadPct = hostStats.FecOverheadPct
+	s.hostFecPacketsSent = hostStats.FecPacketsSent
+	s.pathMu.Unlock()
 }
 
 func (s *RelaySession) pathMonitorLoop(ctx context.Context, baseURL string) {
@@ -765,6 +932,8 @@ func (s *RelaySession) pathMonitorLoop(ctx context.Context, baseURL string) {
 		}
 		s.pathMu.Unlock()
 
+		s.pollHostStats(ctx, baseURL)
+
 		isRelay := !info.Direct && strings.HasPrefix(info.NetworkPath, "relay:")
 		if isRelay {
 			justDegraded := !sawRelay
@@ -778,8 +947,8 @@ func (s *RelaySession) pathMonitorLoop(ctx context.Context, baseURL string) {
 				s.relaySince = time.Now()
 			}
 			// If a 4K Direct session falls back to DERP Relay and cannot punch P2P within 6s
-			// (e.g. Double Symmetric NAT), ask Swift to fast-reconnect at relay resolution (720p/1080p)
-			// so overseas DERP stays smooth instead of dropping 4K keyframes into 1fps / 3s jitter.
+			// (e.g. Double Symmetric NAT), first attempt a live zero-reconnect resolution downgrade
+			// via POST /stream; fall back to Swift reconnect only for older hosts.
 			if s.autoResolution && !s.startedAtRelayRes && !s.sentSustainedRelay && time.Since(s.relaySince) >= 6*time.Second {
 				s.sentSustainedRelay = true
 				shouldDowngradeRes = true
@@ -795,12 +964,22 @@ func (s *RelaySession) pathMonitorLoop(ctx context.Context, baseURL string) {
 				})
 			}
 			if shouldDowngradeRes {
-				s.logf("[session] sustained relay >6s on 4K session (%s, %.0fms); requesting resolution downgrade", info.NetworkPath, info.RTTMs)
-				s.emitControl(map[string]any{
-					"type":        "path-sustained-relay",
-					"networkPath": info.NetworkPath,
-					"rttMs":       info.RTTMs,
-				})
+				resUpdated, err := s.applyRelayThrottleWithOptions("sustained-relay-live-resize", info.RTTMs, true)
+				if err == nil && resUpdated {
+					s.logf("[session] sustained relay >6s (%s, %.0fms); downgraded resolution live without reconnect", info.NetworkPath, info.RTTMs)
+					s.emitControl(map[string]any{
+						"type":        "path-live-resized",
+						"networkPath": info.NetworkPath,
+						"rttMs":       info.RTTMs,
+					})
+				} else {
+					s.logf("[session] sustained relay >6s on 4K session (%s, %.0fms); requesting resolution downgrade", info.NetworkPath, info.RTTMs)
+					s.emitControl(map[string]any{
+						"type":        "path-sustained-relay",
+						"networkPath": info.NetworkPath,
+						"rttMs":       info.RTTMs,
+					})
+				}
 			}
 			return true
 		}
@@ -816,12 +995,24 @@ func (s *RelaySession) pathMonitorLoop(ctx context.Context, baseURL string) {
 			if sawRelay || wasThrottled {
 				sawRelay = false
 				if startedRelayRes {
-					s.logf("[session] path upgraded relay -> Direct P2P (%s, %.0fms); notifying UI for resolution upgrade", info.Endpoint, info.RTTMs)
-					s.emitControl(map[string]any{
-						"type":     "path-upgraded-to-direct",
-						"endpoint": info.Endpoint,
-						"rttMs":    info.RTTMs,
-					})
+					restoredCap, resUpdated, err := s.restoreDirectStreamProfileWithOptions(info.RTTMs, "path-upgraded-live-resize", true)
+					if err == nil && resUpdated {
+						s.logf("[session] path upgraded relay -> Direct P2P (%s, %.0fms); upgraded resolution live without reconnect", info.Endpoint, info.RTTMs)
+						s.emitControl(map[string]any{
+							"type":              "path-restored-direct",
+							"endpoint":          info.Endpoint,
+							"rttMs":             info.RTTMs,
+							"bitrateMbps":       restoredCap,
+							"resolutionUpdated": true,
+						})
+					} else {
+						s.logf("[session] path upgraded relay -> Direct P2P (%s, %.0fms); notifying UI for resolution upgrade", info.Endpoint, info.RTTMs)
+						s.emitControl(map[string]any{
+							"type":     "path-upgraded-to-direct",
+							"endpoint": info.Endpoint,
+							"rttMs":    info.RTTMs,
+						})
+					}
 				} else {
 					restoredCap, err := s.restoreDirectStreamProfile(info.RTTMs, "path-restored-direct")
 					if err != nil {
@@ -883,6 +1074,10 @@ func (s *RelaySession) Stats() RelayStats {
 
 	s.pathMu.Lock()
 	lp := s.lastPath
+	hostBackend := s.hostTransportBackend
+	hostEncoder := s.hostEncoder
+	hostFecPct := s.hostFecOverheadPct
+	hostFecPkts := s.hostFecPacketsSent
 	var peak float64
 	cutoff := time.Now().Add(-30 * time.Second)
 	for _, sample := range s.rttHistory {
@@ -891,6 +1086,11 @@ func (s *RelaySession) Stats() RelayStats {
 		}
 	}
 	s.pathMu.Unlock()
+
+	out.HostTransportBackend = hostBackend
+	out.HostEncoder = hostEncoder
+	out.HostFecOverheadPct = hostFecPct
+	out.HostFecPacketsSent = hostFecPkts
 
 	if lp != nil {
 		out.Direct = lp.Direct
@@ -922,7 +1122,18 @@ func (s *RelaySession) Close() {
 	s.sentSustainedRelay = false
 	s.appliedBitrateMbps = -1
 	s.appliedFPS = 0
+	s.appliedMaxWidth = 0
+	s.appliedMaxHeight = 0
+	s.userMaxWidth = 0
+	s.userMaxHeight = 0
 	s.mu.Unlock()
+
+	s.pathMu.Lock()
+	s.hostTransportBackend = ""
+	s.hostEncoder = ""
+	s.hostFecOverheadPct = 0
+	s.hostFecPacketsSent = 0
+	s.pathMu.Unlock()
 
 	if cancel != nil {
 		cancel()

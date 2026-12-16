@@ -45,10 +45,13 @@ public:
     ~VideoPipeline();
 
     void setTargetBitrate(int bps);
+    void setMaxSize(int maxWidth, int maxHeight);
     bool switchDisplay(Display nextDisplay);
 
 private:
     std::atomic_int targetBitrate_{4000000};
+    std::atomic_int maxWidth_{0};
+    std::atomic_int maxHeight_{0};
     std::mutex switchMutex_;
     std::condition_variable switchCv_;
     std::optional<Display> pendingDisplay_;
