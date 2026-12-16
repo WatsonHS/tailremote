@@ -1225,7 +1225,6 @@ dependencies = [
 name = "tailcore-ffi"
 version = "0.1.0"
 dependencies = [
- "libc",
  "tailcore-proto",
  "tailcore-webrtc",
 ]

@@ -311,9 +311,12 @@ final class HostController {
                 let sessionID = String(parts[2])
                 let action = parts[3]
                 let body = try JSONObject.decode(req.body)
-                if action == "audio" {
+                if action == "audio" || action == "renegotiate" {
                     guard let sdp = body["sdp"] as? String else {
-                        throw PlatformError("Invalid audio offer.", status: 400)
+                        throw PlatformError(
+                            action == "audio" ? "Invalid audio offer." : "Invalid renegotiation offer.",
+                            status: 400
+                        )
                     }
                     guard let answer = try await media.enableAudio(sessionID: sessionID, sdp: sdp) else {
                         throw PlatformError("Session closed.", status: 404)

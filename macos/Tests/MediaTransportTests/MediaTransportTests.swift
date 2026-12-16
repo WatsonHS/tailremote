@@ -73,8 +73,12 @@ final class MediaTransportTests: XCTestCase {
         let receiver: BlackBoxReceiverPeer
         let proxy: UDPImpairmentProxy
         let senderReceivedMessages: LockedArray<String>
+        let senderReceivedRawMessages: LockedArray<Data>
+        let senderOpenedChannels: LockedArray<String>
         let senderConnected: LockedFlag
         let senderDataChannelOpened: LockedFlag
+        let initialOfferSDP: String
+        let initialAnswerSDP: String
 
         @MainActor
         func close() {
@@ -112,7 +116,8 @@ final class MediaTransportTests: XCTestCase {
         fps: Int = 30,
         maxBitrateMbps: Int = 25,
         profile: UDPImpairmentProxy.Profile = .cleanLAN,
-        seed: UInt64 = 0x5441494C_52454D4F
+        seed: UInt64 = 0x5441494C_52454D4F,
+        unreliableMouseChannel: Bool = false
     ) async throws -> Harness {
         let proxy = try UDPImpairmentProxy(profile: profile, seed: seed)
         let receiver = BlackBoxReceiverPeer()
@@ -122,20 +127,28 @@ final class MediaTransportTests: XCTestCase {
         let senderConnected = LockedFlag()
         let senderDataChannelOpened = LockedFlag()
         let senderMessages = LockedArray<String>()
+        let senderRawMessages = LockedArray<Data>()
+        let senderOpenedChannels = LockedArray<String>()
 
         session.onConnected = {
             senderConnected.set()
         }
-        session.onDataChannelOpen = { _ in
+        session.onDataChannelOpen = { label in
+            senderOpenedChannels.append(label)
             senderDataChannelOpened.set()
         }
         session.onDataChannelMessage = { data in
+            senderRawMessages.append(data)
             if let text = String(data: data, encoding: .utf8) {
                 senderMessages.append(text)
             }
         }
 
-        let rawOffer = try await receiver.createInitialOffer(preferredCodec: codec, audio: audio)
+        let rawOffer = try await receiver.createInitialOffer(
+            preferredCodec: codec,
+            audio: audio,
+            unreliableMouseChannel: unreliableMouseChannel
+        )
         let proxiedOffer = proxy.rewriteOfferForSender(rawOffer)
         let options = MediaTransportOfferOptions(
             sdp: proxiedOffer,
@@ -175,8 +188,12 @@ final class MediaTransportTests: XCTestCase {
             receiver: receiver,
             proxy: proxy,
             senderReceivedMessages: senderMessages,
+            senderReceivedRawMessages: senderRawMessages,
+            senderOpenedChannels: senderOpenedChannels,
             senderConnected: senderConnected,
-            senderDataChannelOpened: senderDataChannelOpened
+            senderDataChannelOpened: senderDataChannelOpened,
+            initialOfferSDP: rawOffer,
+            initialAnswerSDP: answer.sdp
         )
     }
 

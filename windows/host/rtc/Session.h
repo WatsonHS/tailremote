@@ -3,7 +3,11 @@
 #include "Input.h"
 #include "Loopback.h"
 #include "RtcMedia.h"
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+#include <tailcore.h>
+#else
 #include <tailrtc.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -45,7 +49,11 @@ class Session {
 public:
     Session(Rtc&, Display, int fps, int maxBitrate, bool showCursor = false);
     ~Session();
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+    bool valid() const { return !closed_.load(std::memory_order_acquire); }
+#else
     bool valid() const { return transport_ != nullptr; }
+#endif
 
     bool updateStream(std::optional<int> fps, std::optional<int> maxBitrate,
                       std::optional<bool> showCursor = std::nullopt, std::string* err = nullptr);
@@ -65,11 +73,19 @@ public:
 
 private:
     static void onConnectedCb(void* ud);
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+    static void onDisconnectedCb(void* ud, int reason);
+    static void onRequestKeyframeCb(void* ud);
+    static void onTargetBitrateCb(void* ud, uint64_t bps, uint32_t fecOverheadPct);
+    static void onDataChannelOpenCb(void* ud, const char* label);
+    static void onDataChannelMessageCb(void* ud, const char* label, const uint8_t* data, size_t len, int isBinary);
+#else
     static void onDisconnectedCb(void* ud);
     static void onRequestKeyframeCb(void* ud);
     static void onTargetBitrateCb(void* ud, uint32_t bps);
     static void onDataChannelOpenCb(void* ud, const char* label);
     static void onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len);
+#endif
 
     void configureStream(int fps, int maxBitrate);
     void startVideoLocked(VideoCodec codec, H264Profile h264Profile, CaptureFitPolicy fitPolicy);
@@ -78,8 +94,14 @@ private:
     Rtc& rtc_;
     Display display_;
     Input input_;
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+    tailcore_session_t* transport_ = nullptr;
+    tailcore_codec_t negotiatedCodec_ = TAILCORE_CODEC_H264;
+    bool pacerStarted_ = false;
+#else
     tailrtc_t* transport_ = nullptr;
     tailrtc_video_codec_t negotiatedCodec_ = TAILRTC_CODEC_H264;
+#endif
     CaptureFitPolicy fitPolicy_{};
     std::unique_ptr<VideoPipeline> video_;
     Loopback loopback_;

@@ -9,4 +9,6 @@ tailcore-proto = { workspace = true }
 tailcore-bwe = { workspace = true }
 tailcore-fec = { workspace = true }
 str0m = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

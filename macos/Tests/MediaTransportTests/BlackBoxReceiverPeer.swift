@@ -59,12 +59,15 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
 
     private var peer: RTCPeerConnection!
     private var dataChannel: RTCDataChannel?
+    private var mouseChannel: RTCDataChannel?
     let videoCollector = VideoFrameCollector()
 
     private let lock = NSLock()
     private var _isConnected = false
     private var _isDataChannelOpen = false
+    private var _isMouseChannelOpen = false
     private var _receivedMessages: [String] = []
+    private var _receivedMouseMessages: [Data] = []
     private var _gatheringComplete = false
     private var _gatherWaiters: [CheckedContinuation<Void, Never>] = []
     private var _remoteVideoTrack: RTCVideoTrack?
@@ -81,9 +84,15 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
 
     var isConnected: Bool { lock.withLock { _isConnected } }
     var isDataChannelOpen: Bool { lock.withLock { _isDataChannelOpen } }
+    var isMouseChannelOpen: Bool { lock.withLock { _isMouseChannelOpen } }
     var receivedMessages: [String] { lock.withLock { _receivedMessages } }
+    var receivedMouseMessages: [Data] { lock.withLock { _receivedMouseMessages } }
 
-    func createInitialOffer(preferredCodec: String? = "H264", audio: Bool = false) async throws -> String {
+    func createInitialOffer(
+        preferredCodec: String? = "H264",
+        audio: Bool = false,
+        unreliableMouseChannel: Bool = false
+    ) async throws -> String {
         let videoInit = RTCRtpTransceiverInit()
         videoInit.direction = .recvOnly
         guard let videoTransceiver = peer.addTransceiver(of: .video, init: videoInit) else {
@@ -113,6 +122,17 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
         dc.delegate = self
         self.dataChannel = dc
 
+        if unreliableMouseChannel {
+            let mouseCfg = RTCDataChannelConfiguration()
+            mouseCfg.isOrdered = false
+            mouseCfg.maxRetransmits = 0
+            guard let mc = peer.dataChannel(forLabel: "mouse", configuration: mouseCfg) else {
+                throw NSError(domain: "BlackBoxReceiverPeer", code: 5, userInfo: [NSLocalizedDescriptionKey: "Failed to create mouse DataChannel"])
+            }
+            mc.delegate = self
+            self.mouseChannel = mc
+        }
+
         let offer = try await peer.offer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil))
         lock.withLock { _gatheringComplete = false }
         try await peer.setLocalDescription(offer)
@@ -137,6 +157,21 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
         return localSDP
     }
 
+    func createIceRestartOffer() async throws -> String {
+        let constraints = RTCMediaConstraints(
+            mandatoryConstraints: ["IceRestart": "true"],
+            optionalConstraints: nil
+        )
+        let offer = try await peer.offer(for: constraints)
+        lock.withLock { _gatheringComplete = false }
+        try await peer.setLocalDescription(offer)
+        await waitForGathering(timeoutSeconds: 1.5, ignoreAlreadyComplete: true)
+        guard let localSDP = peer.localDescription?.sdp else {
+            throw NSError(domain: "BlackBoxReceiverPeer", code: 6, userInfo: [NSLocalizedDescriptionKey: "Missing ICE restart offer SDP"])
+        }
+        return localSDP
+    }
+
     func applyAnswer(_ sdp: String) async throws {
         try await peer.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: sdp))
     }
@@ -147,12 +182,22 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
         return dc.sendData(RTCDataBuffer(data: Data(text.utf8), isBinary: false))
     }
 
+    @discardableResult
+    func sendMouseData(_ data: Data, isBinary: Bool = true) -> Bool {
+        guard let mc = mouseChannel, mc.readyState == .open else { return false }
+        return mc.sendData(RTCDataBuffer(data: data, isBinary: isBinary))
+    }
+
     func waitUntilConnected(timeoutSeconds: Double = 5.0) async -> Bool {
         await waitUntil(timeoutSeconds: timeoutSeconds) { isConnected }
     }
 
     func waitUntilDataChannelOpen(timeoutSeconds: Double = 5.0) async -> Bool {
         await waitUntil(timeoutSeconds: timeoutSeconds) { isDataChannelOpen }
+    }
+
+    func waitUntilMouseChannelOpen(timeoutSeconds: Double = 5.0) async -> Bool {
+        await waitUntil(timeoutSeconds: timeoutSeconds) { isMouseChannelOpen }
     }
 
     func waitForMessage(where predicate: (String) -> Bool, timeoutSeconds: Double = 5.0) async -> String? {
@@ -199,6 +244,9 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
         dataChannel?.delegate = nil
         dataChannel?.close()
         dataChannel = nil
+        mouseChannel?.delegate = nil
+        mouseChannel?.close()
+        mouseChannel = nil
         peer.close()
     }
 
@@ -212,8 +260,8 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
         for w in waiters { w.resume() }
     }
 
-    private func waitForGathering(timeoutSeconds: Double) async {
-        if lock.withLock({ _gatheringComplete }) || peer.iceGatheringState == .complete { return }
+    private func waitForGathering(timeoutSeconds: Double, ignoreAlreadyComplete: Bool = false) async {
+        if lock.withLock({ _gatheringComplete }) || (!ignoreAlreadyComplete && peer.iceGatheringState == .complete) { return }
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 await withCheckedContinuation { continuation in
@@ -275,11 +323,23 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
 
     func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
         if dataChannel.readyState == .open {
-            lock.withLock { _isDataChannelOpen = true }
+            lock.withLock {
+                if dataChannel === mouseChannel || dataChannel.label == "mouse" {
+                    _isMouseChannelOpen = true
+                } else {
+                    _isDataChannelOpen = true
+                }
+            }
         }
     }
 
     func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
+        if dataChannel === mouseChannel || dataChannel.label == "mouse" {
+            lock.withLock {
+                _receivedMouseMessages.append(buffer.data)
+            }
+            return
+        }
         guard !buffer.isBinary, let text = String(data: buffer.data, encoding: .utf8) else { return }
         lock.withLock {
             _receivedMessages.append(text)

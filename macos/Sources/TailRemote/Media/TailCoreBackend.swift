@@ -585,13 +585,23 @@ final class TailCoreSession: MediaTransportSession {
     @MainActor
     @discardableResult
     func sendDataChannelText(_ text: String) -> Bool {
+        sendDataChannelData(Data(text.utf8), unreliable: false, isBinary: false)
+    }
+
+    @MainActor
+    @discardableResult
+    func sendDataChannelData(_ data: Data, unreliable: Bool, isBinary: Bool) -> Bool {
         guard !closed, let handle = coreHandle else { return false }
-        let utf8 = Array(text.utf8)
-        if utf8.isEmpty {
-            return tailcore_send_dc(handle, TAILCORE_DC_RELIABLE, nil, 0, 0) == 0
+        let kind: tailcore_dc_kind_t = unreliable ? TAILCORE_DC_UNRELIABLE : TAILCORE_DC_RELIABLE
+        let binFlag: Int32 = isBinary ? 1 : 0
+        if data.isEmpty {
+            return tailcore_send_dc(handle, kind, nil, 0, binFlag) == 0
         }
-        return utf8.withUnsafeBufferPointer { buf in
-            tailcore_send_dc(handle, TAILCORE_DC_RELIABLE, buf.baseAddress, buf.count, 0) == 0
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return false
+            }
+            return tailcore_send_dc(handle, kind, base, raw.count, binFlag) == 0
         }
     }
 

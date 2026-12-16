@@ -552,4 +552,190 @@ extension MediaTransportTests {
         let after = openFDCount()
         XCTAssertLessThanOrEqual(after - baseline, 1, "Rapid 25-session burst leaked FDs: baseline=\(baseline) after=\(after)")
     }
+
+    // MARK: - Test 12: Phase 2B Dual DataChannel Isolation & Hot Stream Update
+
+    @MainActor
+    func test12_DualDataChannelIsolationAndHotStreamUpdate() async throws {
+        try XCTSkipIf(Self.backend?.kind != .tailcore, "Dual unreliable/reliable DataChannel isolation is TailCore-specific")
+
+        let harness = try await makeConnectedHarness(
+            codec: "H264",
+            audio: false,
+            fps: 30,
+            maxBitrateMbps: 15,
+            profile: .cleanLAN,
+            seed: 0xBEEF_0012,
+            unreliableMouseChannel: true
+        )
+        let feed = startVideoFeed(session: harness.session, width: 1280, height: 720, fps: 30)
+        defer {
+            feed.cancel()
+            harness.close()
+        }
+
+        let inputOpen = await harness.receiver.waitUntilDataChannelOpen(timeoutSeconds: 4.0)
+        let mouseOpen = await harness.receiver.waitUntilMouseChannelOpen(timeoutSeconds: 4.0)
+        XCTAssertTrue(inputOpen, "Expected reliable 'input' DataChannel to open")
+        XCTAssertTrue(mouseOpen, "Expected unreliable 'mouse' DataChannel to open")
+
+        let senderSawBoth = await waitUntil(timeoutSeconds: 3.0) {
+            let labels = Set(harness.senderOpenedChannels.snapshot())
+            return labels.contains("input") && labels.contains("mouse")
+        }
+        XCTAssertTrue(senderSawBoth, "Expected TailCore to report both 'input' and 'mouse' DC open, got \(harness.senderOpenedChannels.snapshot())")
+
+        // Blast a large 64 KiB clipboard payload on reliable 'input' concurrently with rapid binary packets on unreliable 'mouse'.
+        let largeClipboard = "CLIP:" + String(repeating: "A", count: 60_000) + ":END"
+        XCTAssertTrue(harness.session.sendDataChannelText(largeClipboard), "Failed to queue 64 KiB reliable DC payload")
+
+        var expectedMousePackets: [Data] = []
+        for i in 0..<12 {
+            let pkt = Data([0x01, UInt8(i), 0x10, 0x20, 0x30, 0x40])
+            expectedMousePackets.append(pkt)
+            XCTAssertTrue(
+                harness.session.sendDataChannelData(pkt, unreliable: true, isBinary: true),
+                "Failed to queue unreliable mouse packet #\(i)"
+            )
+        }
+
+        let receivedMouse = await waitUntil(timeoutSeconds: 4.0) {
+            harness.receiver.receivedMouseMessages.count >= 8
+        }
+        XCTAssertTrue(receivedMouse, "Expected unreliable 'mouse' channel to receive rapid packets without HoL block, got \(harness.receiver.receivedMouseMessages.count)")
+
+        let receivedClipboard = await harness.receiver.waitForMessage(
+            where: { $0.hasPrefix("CLIP:") && $0.hasSuffix(":END") && $0.count == largeClipboard.count },
+            timeoutSeconds: 5.0
+        )
+        XCTAssertNotNil(receivedClipboard, "Expected full 64 KiB reliable clipboard payload to arrive intact on 'input'")
+
+        // Reverse direction: receiver sends binary mouse packet on unreliable 'mouse' channel.
+        let reverseMouse = Data([0x02, 0x7F, 0x00, 0x01, 0xAA, 0xBB])
+        XCTAssertTrue(harness.receiver.sendMouseData(reverseMouse, isBinary: true))
+        let senderGotReverseMouse = await waitUntil(timeoutSeconds: 3.0) {
+            harness.senderReceivedRawMessages.snapshot().contains(reverseMouse)
+        }
+        XCTAssertTrue(senderGotReverseMouse, "Expected TailCore to deliver reverse unreliable 'mouse' binary packet")
+
+        // Verify hot updateStream mid-session (step down cap to 4 Mbps, then raise to 20 Mbps @ 60 fps) keeps video decoding smoothly.
+        let initialDecoded = await harness.receiver.waitForDecodedFrames(atLeast: 15, timeoutSeconds: 4.0)
+        XCTAssertTrue(initialDecoded, "Expected initial video frames before updateStream")
+
+        XCTAssertTrue(harness.session.updateStream(maxBitrateMbps: 4, updateBitrate: true, fps: 30))
+        try? await Task.sleep(for: .milliseconds(350))
+        let countAfterDown = harness.receiver.videoCollector.snapshot().count
+        let progressedDown = await harness.receiver.waitForDecodedFrames(atLeast: countAfterDown + 10, timeoutSeconds: 3.0)
+        XCTAssertTrue(progressedDown, "Video stalled after updateStream(maxBitrateMbps: 4)")
+
+        XCTAssertTrue(harness.session.updateStream(maxBitrateMbps: 20, updateBitrate: true, fps: 60))
+        let countAfterUp = harness.receiver.videoCollector.snapshot().count
+        let progressedUp = await harness.receiver.waitForDecodedFrames(atLeast: countAfterUp + 12, timeoutSeconds: 3.0)
+        XCTAssertTrue(progressedUp, "Video stalled after updateStream(maxBitrateMbps: 20, fps: 60)")
+
+        feed.cancel()
+        await feed.value
+        harness.close()
+
+        recordScore(String(
+            format: "[12] Dual-DC + StreamUpd | mouseRx=%d/12 | clipBytes=%d | revMouse=ok | decoded=%d",
+            harness.receiver.receivedMouseMessages.count,
+            receivedClipboard?.count ?? 0,
+            harness.receiver.videoCollector.snapshot().count
+        ))
+    }
+
+    // MARK: - Test 13: Phase 2B Mid-Session Real ICE Restart Recovery
+
+    @MainActor
+    func test13_MidSessionIceRestartRecovery() async throws {
+        try XCTSkipIf(Self.backend?.kind != .tailcore, "Mid-session ICE restart recovery is TailCore-specific")
+
+        func extractSDPAttr(_ sdp: String, prefix: String) -> String? {
+            for line in sdp.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix(prefix) {
+                    return String(trimmed.dropFirst(prefix.count))
+                }
+            }
+            return nil
+        }
+
+        let harness = try await makeConnectedHarness(
+            codec: "H264",
+            audio: false,
+            fps: 30,
+            maxBitrateMbps: 12,
+            profile: .cleanLAN,
+            seed: 0xBEEF_0013
+        )
+        let disconnected = LockedFlag()
+        harness.session.onDisconnected = {
+            disconnected.set()
+        }
+
+        let feed = startVideoFeed(session: harness.session, width: 1280, height: 720, fps: 30)
+        defer {
+            feed.cancel()
+            harness.close()
+        }
+
+        let dcOpen = await harness.receiver.waitUntilDataChannelOpen(timeoutSeconds: 4.0)
+        XCTAssertTrue(dcOpen, "Expected initial DataChannel open before ICE restart")
+        let initialDecoded = await harness.receiver.waitForDecodedFrames(atLeast: 20, timeoutSeconds: 4.0)
+        XCTAssertTrue(initialDecoded, "Expected >= 20 decoded frames before ICE restart")
+
+        let initialOfferUfrag = extractSDPAttr(harness.initialOfferSDP, prefix: "a=ice-ufrag:")
+        let initialAnswerUfrag = extractSDPAttr(harness.initialAnswerSDP, prefix: "a=ice-ufrag:")
+
+        // Trigger a genuine libwebrtc ICE restart offer (rotates ice-ufrag/ice-pwd and re-gathers candidates).
+        let rawRestartOffer = try await harness.receiver.createIceRestartOffer()
+        let restartOfferUfrag = extractSDPAttr(rawRestartOffer, prefix: "a=ice-ufrag:")
+        XCTAssertNotNil(restartOfferUfrag)
+        XCTAssertNotEqual(restartOfferUfrag, initialOfferUfrag, "Expected libwebrtc ICE restart offer to rotate ice-ufrag")
+
+        let proxiedRestartOffer = harness.proxy.rewriteOfferForSender(rawRestartOffer)
+        let rawRestartAnswer = try await harness.session.renegotiateAudio(offerSDP: proxiedRestartOffer)
+        let restartAnswer = try XCTUnwrap(rawRestartAnswer, "TailCore returned nil answer for ICE restart offer")
+
+        let restartAnswerUfrag = extractSDPAttr(restartAnswer, prefix: "a=ice-ufrag:")
+        XCTAssertNotNil(restartAnswerUfrag)
+        XCTAssertNotEqual(restartAnswerUfrag, initialAnswerUfrag, "Expected TailCore ICE restart answer to rotate local ice-ufrag")
+
+        let proxiedRestartAnswer = harness.proxy.rewriteAnswerForReceiver(restartAnswer)
+        try await harness.receiver.applyAnswer(proxiedRestartAnswer)
+
+        // Video must keep decoding smoothly past the ICE restart without triggering a disconnect.
+        let countAtRestart = harness.receiver.videoCollector.snapshot().count
+        let recoveredVideo = await harness.receiver.waitForDecodedFrames(atLeast: countAtRestart + 30, timeoutSeconds: 5.0)
+        XCTAssertTrue(recoveredVideo, "Video failed to continue decoding after mid-session ICE restart (stuck at \(harness.receiver.videoCollector.snapshot().count))")
+        XCTAssertFalse(disconnected.get(), "Session must NOT fire onDisconnected during a clean mid-session ICE restart")
+
+        // Verify bidirectional DataChannel remains alive after ICE restart.
+        let pingToken = "post-ice-restart-ping"
+        let pongToken = "post-ice-restart-pong"
+        XCTAssertTrue(harness.session.sendDataChannelText(pingToken), "Sender DC send failed after ICE restart")
+        let gotPing = await harness.receiver.waitForMessage(where: { $0 == pingToken }, timeoutSeconds: 3.0)
+        XCTAssertEqual(gotPing, pingToken, "Receiver did not receive DC message after ICE restart")
+
+        XCTAssertTrue(harness.receiver.sendDataChannelText(pongToken), "Receiver DC send failed after ICE restart")
+        let gotPong = await waitUntil(timeoutSeconds: 3.0) {
+            harness.senderReceivedMessages.snapshot().contains(pongToken)
+        }
+        XCTAssertTrue(gotPong, "Sender did not receive DC message after ICE restart")
+
+        let finalDecoded = harness.receiver.videoCollector.snapshot().count
+        feed.cancel()
+        await feed.value
+        harness.close()
+
+        recordScore(String(
+            format: "[13] Mid-Session ICE Rst | ufrag=%@->%@ | decoded=%d->%d | dc=bidir-ok | disc=%@",
+            initialAnswerUfrag ?? "?",
+            restartAnswerUfrag ?? "?",
+            countAtRestart,
+            finalDecoded,
+            disconnected.get() ? "YES" : "no"
+        ))
+    }
 }

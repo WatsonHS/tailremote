@@ -2,6 +2,9 @@
 #include "Json.h"
 #include "Service.h"
 #include "TailHTTP.h"
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+#include "transfer_pacer.h"
+#endif
 #include <objbase.h>
 #include <timeapi.h>
 #include <algorithm>
@@ -52,6 +55,14 @@ Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCu
     stats->maxBitrate = maxBitrate;
     startBitrate_ = std::clamp(int(width * height * fps * 0.06), 1500000, 16000000);
 
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+    // TailCore session is instantiated inside answer() once host IP and codec preference are known.
+    if (timeBeginPeriod(1) == TIMERR_NOERROR) {
+        timerPeriodActive_ = true;
+    }
+    http::globalTransferPacer().sessionStarted();
+    pacerStarted_ = true;
+#else
     tailrtc_config_t cfg{};
     cfg.user_data = this;
     cfg.on_connected = &Session::onConnectedCb;
@@ -73,11 +84,19 @@ Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCu
         timerPeriodActive_ = true;
     }
     http::globalTransferPacer().sessionStarted();
+#endif
 }
 
 Session::~Session() {
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+    if (pacerStarted_) {
+        http::globalTransferPacer().sessionEnded();
+        pacerStarted_ = false;
+    }
+#else
     const bool hadTransport = (transport_ != nullptr);
     if (hadTransport) http::globalTransferPacer().sessionEnded();
+#endif
     loopback_.stop();
     std::unique_ptr<VideoPipeline> videoToStop;
     {
@@ -86,7 +105,11 @@ Session::~Session() {
     }
     videoToStop.reset();
     if (transport_) {
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+        tailcore_destroy(transport_);
+#else
         tailrtc_destroy(transport_);
+#endif
         transport_ = nullptr;
     }
     input_.release();
@@ -103,6 +126,20 @@ void Session::onConnectedCb(void* ud) {
     self->stats->forceKeyFrame.store(true, std::memory_order_release);
 }
 
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+void Session::onDisconnectedCb(void* ud, int) {
+    auto* self = static_cast<Session*>(ud);
+    self->closed_.store(true, std::memory_order_release);
+}
+
+void Session::onRequestKeyframeCb(void* ud) {
+    auto* self = static_cast<Session*>(ud);
+    self->stats->forceKeyFrame.store(true, std::memory_order_release);
+}
+
+void Session::onTargetBitrateCb(void* ud, uint64_t bps64, uint32_t) {
+    const uint32_t bps = bps64 > 0x7FFFFFFFULL ? 0x7FFFFFFFu : static_cast<uint32_t>(bps64);
+#else
 void Session::onDisconnectedCb(void* ud) {
     auto* self = static_cast<Session*>(ud);
     self->closed_.store(true, std::memory_order_release);
@@ -114,6 +151,7 @@ void Session::onRequestKeyframeCb(void* ud) {
 }
 
 void Session::onTargetBitrateCb(void* ud, uint32_t bps) {
+#endif
     auto* self = static_cast<Session*>(ud);
     const int cap = std::max(300000, self->maxBitrateAtomic_.load(std::memory_order_relaxed));
     const int clamped = std::clamp(static_cast<int>(bps), 300000, cap);
@@ -134,7 +172,11 @@ void Session::onDataChannelOpenCb(void* ud, const char* label) {
     self->dcOpen_.store(true, std::memory_order_release);
 }
 
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+void Session::onDataChannelMessageCb(void* ud, const char*, const uint8_t* data, size_t len, int) {
+#else
 void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) {
+#endif
     auto* self = static_cast<Session*>(ud);
     if (!data || len == 0) return;
     self->peerEventCount_.fetch_add(1, std::memory_order_relaxed);
@@ -191,6 +233,17 @@ void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, Captur
         display_, stats, codec, h264Profile, fitPolicy, initialRate,
         [this](const EncodedPacket& p, uint32_t rtpTs90k) {
             if (!transport_ || !p.data || p.size == 0) return;
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+            tailcore_video_frame_t vf{};
+            vf.data = p.data;
+            vf.len = p.size;
+            vf.rtp_timestamp = rtpTs90k;
+            vf.capture_time_us = GetTickCount64() * 1000ULL;
+            vf.is_keyframe = p.key ? 1 : 0;
+            vf.is_avcc = 0; // WMF outputs Annex-B start-code NAL units
+            vf.codec = negotiatedCodec_;
+            tailcore_send_video(transport_, &vf);
+#else
             tailrtc_video_frame_t vf{};
             vf.codec = negotiatedCodec_;
             vf.data = p.data;
@@ -199,6 +252,7 @@ void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, Captur
             vf.rtp_timestamp_90khz = rtpTs90k;
             vf.is_keyframe = p.key ? 1 : 0;
             tailrtc_send_video_frame_ex(transport_, &vf);
+#endif
         },
         [this](RECT b) { input_.setBounds(b); },
         [this] { closed_.store(true, std::memory_order_release); },
@@ -218,7 +272,11 @@ void Session::syncAudioLocked(bool wantAudio) {
         if (!loopback_.running()) {
             loopback_.start([this](const uint8_t* opusData, size_t len, uint32_t rtpTs48k) {
                 if (!transport_ || !opusData || len == 0) return;
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+                tailcore_send_audio(transport_, opusData, len, rtpTs48k);
+#else
                 tailrtc_send_audio_packet(transport_, opusData, len, rtpTs48k);
+#endif
             });
         }
     } else if (loopback_.running()) {
@@ -231,10 +289,17 @@ bool Session::answer(const std::string& offer, const std::string& ip, bool audio
                      const std::string& codec, const std::string& preferredCodec, bool direct,
                      int hevcLevel, int maxWidth, int maxHeight) {
     std::lock_guard lock(negotiation_);
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+    if (closed_.load(std::memory_order_acquire)) {
+        errOut = "Session is closed";
+        return false;
+    }
+#else
     if (!transport_) {
         errOut = "Session is closed";
         return false;
     }
+#endif
     if (ip.empty()) {
         errOut = direct ? "No local network interface IP available"
                         : "No Tailscale IPv4 address available";
@@ -277,8 +342,82 @@ bool Session::answer(const std::string& offer, const std::string& ip, bool audio
             return false;
         }
 
-        tailrtc_set_preferred_codec(transport_, wantH265 ? "H265" : "H264");
         const bool tailscaleOnly = !direct && ip != "127.0.0.1" && ip != "::1";
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+        tailcore_config_t cfg{};
+        cfg.mode = TAILCORE_MODE_WEBRTC;
+        cfg.codec_pref = wantH265 ? TAILCORE_CODEC_H265 : TAILCORE_CODEC_H264;
+        cfg.fec_mode = TAILCORE_FEC_ADAPTIVE;
+        cfg.net_hint = TAILCORE_NET_AUTO;
+        cfg.tailscale_only = tailscaleOnly ? 1 : 0;
+        cfg.min_bitrate_bps = 300000ULL;
+        cfg.max_bitrate_bps = static_cast<uint64_t>(std::max(300000, maxBitrate_));
+        cfg.initial_bitrate_bps = static_cast<uint64_t>(std::min(startBitrate_, std::max(300000, maxBitrate_)));
+        cfg.target_fps = static_cast<uint32_t>(std::max(1, fps_));
+        cfg.mtu = 1140u;
+        cfg.pacing_burst_bytes = 0u;
+        cfg.fec_max_overhead_pct = 30u;
+        cfg.host_ips = hostIps;
+        cfg.host_ip_count = 1;
+        cfg.callbacks.user_data = this;
+        cfg.callbacks.on_connected = &Session::onConnectedCb;
+        cfg.callbacks.on_disconnected = &Session::onDisconnectedCb;
+        cfg.callbacks.on_keyframe_request = &Session::onRequestKeyframeCb;
+        cfg.callbacks.on_target_bitrate = &Session::onTargetBitrateCb;
+        cfg.callbacks.on_dc_open = &Session::onDataChannelOpenCb;
+        cfg.callbacks.on_dc_message = &Session::onDataChannelMessageCb;
+
+        transport_ = tailcore_create(&cfg);
+        if (!transport_) {
+            errOut = "Failed to initialize TailCore transport";
+            return false;
+        }
+        int rc = tailcore_negotiate_offer(transport_, offer.c_str(), answerBuf.data(), answerBuf.size());
+        if (rc <= 0) {
+            errOut = "Invalid SDP offer (code " + std::to_string(rc) + ")";
+            return false;
+        }
+        remoteIceUfrag_ = extractSdpAttr(offer, "a=ice-ufrag:");
+        remoteIcePwd_ = extractSdpAttr(offer, "a=ice-pwd:");
+        offered_.store(true, std::memory_order_release);
+        rateConfigured_ = true;
+
+        tailcore_stats_t st{};
+        tailcore_get_stats(transport_, &st);
+        negotiatedCodec_ = st.negotiated_codec;
+        const VideoCodec encCodec = (negotiatedCodec_ == TAILCORE_CODEC_H265) ? VideoCodec::H265 : VideoCodec::H264;
+        const H264Profile h264Profile = h264ProfileFromLevelId(st.negotiated_profile_level_id);
+        const CaptureLimits limits = (encCodec == VideoCodec::H265)
+            ? resolveHevcLimits(st.negotiated_fmtp, hevcLevel)
+            : resolveH264Limits(st.negotiated_profile_level_id);
+        fitPolicy_ = CaptureFitPolicy{limits, maxWidth, maxHeight};
+        const int nativeW = std::max(2, static_cast<int>(std::max<LONG>(0, display_.bounds.right - display_.bounds.left)));
+        const int nativeH = std::max(2, static_cast<int>(std::max<LONG>(0, display_.bounds.bottom - display_.bounds.top)));
+        const PixelSize fitted = fittedPixelSize(nativeW, nativeH, fps_, fitPolicy_.limits,
+                                                 fitPolicy_.maxWidth, fitPolicy_.maxHeight);
+        startBitrate_ = std::clamp(int(double(fitted.width) * double(fitted.height) * fps_ * 0.06), 1500000, 16000000);
+        startVideoLocked(encCodec, h264Profile, fitPolicy_);
+        syncAudioLocked(audio && st.has_audio != 0);
+    } else {
+        if (!transport_) {
+            errOut = "Session is closed";
+            return false;
+        }
+        int rc = tailcore_renegotiate_offer(transport_, offer.c_str(), answerBuf.data(), answerBuf.size());
+        if (rc <= 0) {
+            errOut = "SDP renegotiation failed (code " + std::to_string(rc) + ")";
+            return false;
+        }
+        const std::string newUfrag = extractSdpAttr(offer, "a=ice-ufrag:");
+        const std::string newPwd = extractSdpAttr(offer, "a=ice-pwd:");
+        if (!newUfrag.empty()) remoteIceUfrag_ = newUfrag;
+        if (!newPwd.empty()) remoteIcePwd_ = newPwd;
+        tailcore_stats_t st{};
+        tailcore_get_stats(transport_, &st);
+        syncAudioLocked(audio && st.has_audio != 0);
+    }
+#else
+        tailrtc_set_preferred_codec(transport_, wantH265 ? "H265" : "H264");
         tailrtc_set_tailscale_only(transport_, tailscaleOnly ? 1 : 0);
         tailrtc_set_bitrate_limits(transport_, 300000u, static_cast<uint32_t>(std::max(300000, maxBitrate_)));
 
@@ -327,6 +466,7 @@ bool Session::answer(const std::string& offer, const std::string& ip, bool audio
         tailrtc_get_stats(transport_, &st);
         syncAudioLocked(audio && st.audio_enabled != 0);
     }
+#endif
 
     answerBuf.resize(std::strlen(answerBuf.c_str()));
     sdpOut = std::move(answerBuf);
@@ -343,7 +483,11 @@ void Session::configureStream(int fps, int cap) {
            !lastTargetBitrate_.compare_exchange_weak(prevTarget, clampedCap, std::memory_order_relaxed)) {}
     rateConfigured_ = true;
     if (transport_) {
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+        tailcore_update_stream(transport_, static_cast<uint64_t>(clampedCap), static_cast<uint32_t>(std::max(1, fps)), TAILCORE_NET_AUTO);
+#else
         tailrtc_set_bitrate_limits(transport_, 300000u, static_cast<uint32_t>(clampedCap));
+#endif
     }
     {
         std::lock_guard lock(videoMutex_);
@@ -428,7 +572,12 @@ void Session::displayChanged() {
 
 void Session::sendMessage(const std::string& text) {
     if (!transport_ || !dcOpen_.load(std::memory_order_acquire)) return;
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+    tailcore_send_dc(transport_, TAILCORE_DC_RELIABLE,
+                     reinterpret_cast<const uint8_t*>(text.data()), text.size(), 0);
+#else
     tailrtc_send_datachannel(transport_, text.data(), text.size());
+#endif
 }
 
 bool Session::expired() const {
@@ -437,6 +586,15 @@ bool Session::expired() const {
         return std::chrono::steady_clock::now() - created_ > std::chrono::seconds(40);
     }
     if (!transport_) return true;
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+    tailcore_stats_t st{};
+    tailcore_get_stats(transport_, &st);
+    const uint64_t signals = st.rtcp_rr_received + st.pli_count + st.fir_count + st.nack_count +
+                             peerEventCount_.load(std::memory_order_relaxed);
+    std::lock_guard lock(livenessMutex_);
+    return isActiveStreamPeerTimedOut(liveness_, GetTickCount64(), st.connected != 0,
+                                      st.rtcp_rr_received, signals, st.video_packets_sent);
+#else
     tailrtc_stats_t st{};
     tailrtc_get_stats(transport_, &st);
     const uint64_t signals = st.rtcp_rr_received + st.pli_count + st.fir_count + st.nack_count +
@@ -444,6 +602,7 @@ bool Session::expired() const {
     std::lock_guard lock(livenessMutex_);
     return isActiveStreamPeerTimedOut(liveness_, GetTickCount64(), st.connected != 0,
                                       st.rtcp_rr_received, signals, st.frames_sent);
+#endif
 }
 
 SessionDiag Session::diagnostics() const {
@@ -452,6 +611,20 @@ SessionDiag Session::diagnostics() const {
         d.connectionState = "closed";
         d.iceState = "closed";
     } else if (transport_) {
+#ifdef TAILREMOTE_USE_TAILCORE_RS
+        tailcore_stats_t st{};
+        tailcore_get_stats(transport_, &st);
+        if (st.connected) {
+            d.connectionState = "connected";
+            d.iceState = "connected";
+        } else if (offered_.load(std::memory_order_acquire)) {
+            d.connectionState = "connecting";
+            d.iceState = "checking";
+        } else {
+            d.connectionState = "new";
+            d.iceState = "new";
+        }
+#else
         tailrtc_stats_t st{};
         tailrtc_get_stats(transport_, &st);
         if (st.connected) {
@@ -467,6 +640,7 @@ SessionDiag Session::diagnostics() const {
             d.connectionState = "new";
             d.iceState = "new";
         }
+#endif
     } else {
         d.connectionState = "new";
         d.iceState = "new";

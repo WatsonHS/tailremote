@@ -75,9 +75,22 @@ target_link_libraries(media PUBLIC $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> advapi32 d
 add_executable(tailremote-probe EXCLUDE_FROM_ALL host/probe.cpp)
 target_link_libraries(tailremote-probe PRIVATE media)
 
-set(TAILRTC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(TAILRTC_DTLS_SERVER_ONLY ON CACHE BOOL "" FORCE)
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc" "${CMAKE_CURRENT_BINARY_DIR}/tailrtc")
+option(TAILREMOTE_USE_TAILCORE_RS "Use Rust tailcore-rs transport engine instead of C11 tailrtc" OFF)
+
+if(TAILREMOTE_USE_TAILCORE_RS)
+  set(_tailcore_default_lib "${CMAKE_CURRENT_SOURCE_DIR}/../tailcore/target/x86_64-pc-windows-msvc/release/tailcore_ffi.lib")
+  if(NOT EXISTS "${_tailcore_default_lib}")
+    set(_tailcore_default_lib "${CMAKE_CURRENT_SOURCE_DIR}/../tailcore/target/release/tailcore_ffi.lib")
+  endif()
+  set(TAILCORE_LIB_PATH "${_tailcore_default_lib}" CACHE FILEPATH "Path to Rust tailcore_ffi.lib (built with +crt-static)")
+  if(NOT EXISTS "${TAILCORE_LIB_PATH}")
+    message(FATAL_ERROR "TAILREMOTE_USE_TAILCORE_RS=ON requires tailcore_ffi.lib at '${TAILCORE_LIB_PATH}'. Run tailcore/build_windows.ps1 first.")
+  endif()
+else()
+  set(TAILRTC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(TAILRTC_DTLS_SERVER_ONLY ON CACHE BOOL "" FORCE)
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc" "${CMAKE_CURRENT_BINARY_DIR}/tailrtc")
+endif()
 
 add_library(rtc STATIC
   host/rtc/Input.cpp
@@ -90,8 +103,15 @@ target_include_directories(rtc PRIVATE ../shared)
 set_target_properties(rtc PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_definitions(rtc PUBLIC _WIN32_WINNT=0x0A00)
 target_compile_options(rtc PUBLIC /utf-8)
-target_link_libraries(rtc PUBLIC media tailrtc ws2_32 iphlpapi
-  ole32 oleaut32 crypt32 bcrypt advapi32 shell32 user32 gdi32 shlwapi uuid mf mfplat mfuuid d3dcompiler dwmapi winmm)
+if(TAILREMOTE_USE_TAILCORE_RS)
+  target_compile_definitions(rtc PUBLIC TAILREMOTE_USE_TAILCORE_RS=1)
+  target_include_directories(rtc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../tailcore/include")
+  target_link_libraries(rtc PUBLIC media "${TAILCORE_LIB_PATH}" ws2_32 iphlpapi ntdll userenv
+    ole32 oleaut32 crypt32 bcrypt advapi32 shell32 user32 gdi32 shlwapi uuid mf mfplat mfuuid d3dcompiler dwmapi winmm)
+else()
+  target_link_libraries(rtc PUBLIC media tailrtc ws2_32 iphlpapi
+    ole32 oleaut32 crypt32 bcrypt advapi32 shell32 user32 gdi32 shlwapi uuid mf mfplat mfuuid d3dcompiler dwmapi winmm)
+endif()
 
 if(MSVC)
   # Keep /Ob1 on hot per-frame / per-packet TUs; compile cold control-plane TUs with /Ob0 for size.
@@ -100,7 +120,11 @@ if(MSVC)
     tailrtc_crypto.c tailrtc_send.c
     srtp_wrap.c rtp_rtcp.c bwe.c tailrtc_media.c tailrtc_transport.c sctp_data.c
   )
-  foreach(_tgt media rtc tailrtc)
+  set(_tv_opt_targets media rtc)
+  if(NOT TAILREMOTE_USE_TAILCORE_RS)
+    list(APPEND _tv_opt_targets tailrtc)
+  endif()
+  foreach(_tgt ${_tv_opt_targets})
     get_target_property(_src_dir ${_tgt} SOURCE_DIR)
     get_target_property(_srcs ${_tgt} SOURCES)
     foreach(_src IN LISTS _srcs)

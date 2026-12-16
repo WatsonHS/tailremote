@@ -196,6 +196,20 @@ pub fn extract_fmtp_param(fmtp: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Extract a session/media SDP attribute value like `a=ice-ufrag:` or `a=ice-pwd:`.
+pub fn extract_sdp_attr(sdp: &str, prefix: &str) -> Option<String> {
+    for raw_line in sdp.lines() {
+        let line = raw_line.trim();
+        if let Some(val) = line.strip_prefix(prefix) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Extract the exact raw fmtp string for a given payload type from an SDP (preserves peer's exact
 /// H.264 profile-level-id or H.265 profile-id/tier-flag/level-id values).
 pub fn find_fmtp_for_pt(sdp: &str, target_pt: u8) -> Option<String> {

@@ -120,16 +120,12 @@ final class MediaEngine {
         if let backend {
             self.backend = backend
         } else {
-            #if !TAILREMOTE_RELEASE_APP
             do {
                 self.backend = try MediaTransportRegistry.makeBackend()
             } catch {
                 NSLog("TailRemote: %@; falling back to 'tailrtc'.", error.localizedDescription)
                 self.backend = TailRTCBackend(useSystemAudioCapture: true)
             }
-            #else
-            self.backend = TailRTCBackend(useSystemAudioCapture: true)
-            #endif
         }
     }
 

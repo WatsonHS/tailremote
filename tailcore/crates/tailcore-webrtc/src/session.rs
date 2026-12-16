@@ -1,7 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -24,7 +23,10 @@ use tailcore_proto::{
     VideoFrameInput,
 };
 
-use crate::sdp_helper::{extract_fmtp_param, filter_host_ips, find_fmtp_for_pt, inspect_sdp};
+use crate::sdp_helper::{
+    extract_fmtp_param, extract_sdp_attr, filter_host_ips, find_fmtp_for_pt, inspect_sdp,
+};
+use crate::waiter::WakePipe;
 
 pub struct SessionCallbacks {
     pub on_connected: Option<Box<dyn Fn() + Send + Sync>>,
@@ -111,75 +113,6 @@ enum Command {
     },
     SetFixedBitrate(Option<u64>),
     Shutdown,
-}
-
-/// Self-pipe wakeup primitive on Unix so the I/O thread wakes from `poll()` in < 20us
-/// and closes both FDs deterministically on `Drop` (zero FD leaks!).
-struct WakePipe {
-    read_fd: libc::c_int,
-    write_fd: libc::c_int,
-}
-
-impl WakePipe {
-    fn new() -> std::io::Result<Self> {
-        let mut fds = [0 as libc::c_int; 2];
-        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        unsafe {
-            for fd in fds {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-                let clo = libc::fcntl(fd, libc::F_GETFD);
-                if clo >= 0 {
-                    libc::fcntl(fd, libc::F_SETFD, clo | libc::FD_CLOEXEC);
-                }
-            }
-        }
-        Ok(Self {
-            read_fd: fds[0],
-            write_fd: fds[1],
-        })
-    }
-
-    fn wake(&self) {
-        let byte: u8 = 1;
-        unsafe {
-            let _ = libc::write(self.write_fd, &byte as *const u8 as *const libc::c_void, 1);
-        }
-    }
-
-    fn drain(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            let n = unsafe {
-                libc::read(
-                    self.read_fd,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-        }
-    }
-
-    fn read_fd(&self) -> libc::c_int {
-        self.read_fd
-    }
-}
-
-impl Drop for WakePipe {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.read_fd);
-            libc::close(self.write_fd);
-        }
-    }
 }
 
 struct SharedState {
@@ -397,7 +330,12 @@ struct IoRunner {
     dc_labels: HashMap<ChannelId, String>,
     reliable_dc: Option<ChannelId>,
     unreliable_dc: Option<ChannelId>,
-    pending_dc_writes: VecDeque<(DataChannelKind, Vec<u8>, bool)>,
+    pending_unreliable_dc: VecDeque<(Vec<u8>, bool)>,
+    pending_reliable_dc: VecDeque<(Vec<u8>, bool)>,
+
+    remote_ice_ufrag: String,
+    remote_ice_pwd: String,
+    ice_restarting_until: Option<Instant>,
 
     target_fps: u32,
     last_reported_bitrate: (u64, u32),
@@ -486,7 +424,11 @@ impl IoRunner {
             dc_labels: HashMap::new(),
             reliable_dc: None,
             unreliable_dc: None,
-            pending_dc_writes: VecDeque::new(),
+            pending_unreliable_dc: VecDeque::new(),
+            pending_reliable_dc: VecDeque::new(),
+            remote_ice_ufrag: String::new(),
+            remote_ice_pwd: String::new(),
+            ice_restarting_until: None,
             target_fps,
             last_reported_bitrate: (0, 0),
             last_inbound_udp_at: None,
@@ -566,53 +508,35 @@ impl IoRunner {
             // 7. Compute next poll wait duration.
             let wait_ms = self.compute_poll_timeout_ms(now, next_rtc_timeout);
 
-            // 8. Poll wake pipe + all bound UDP sockets.
-            let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(1 + self.sockets.len());
-            pollfds.push(libc::pollfd {
-                fd: self.shared.wake.read_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            for bs in &self.sockets {
-                pollfds.push(libc::pollfd {
-                    fd: bs.socket.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
+            // 8. Cross-platform poll on wake channel + all bound UDP sockets.
+            let mut ready_sockets = Vec::with_capacity(self.sockets.len());
+            {
+                let sock_refs: Vec<&UdpSocket> = self.sockets.iter().map(|s| &s.socket).collect();
+                self.shared
+                    .wake
+                    .poll_ready(&sock_refs, wait_ms, &mut ready_sockets);
             }
 
-            let rc = unsafe {
-                libc::poll(
-                    pollfds.as_mut_ptr(),
-                    pollfds.len() as libc::nfds_t,
-                    wait_ms,
-                )
-            };
-
-            if rc > 0 {
-                if (pollfds[0].revents & libc::POLLIN) != 0 {
-                    self.shared.wake.drain();
-                }
-
-                // Receive all available datagrams from every ready UDP socket.
-                let sock_count = self.sockets.len();
-                for idx in 0..sock_count {
-                    if (pollfds[idx + 1].revents & libc::POLLIN) == 0 {
-                        continue;
-                    }
-                    loop {
-                        let res = self.sockets[idx].socket.recv_from(&mut recv_buf);
-                        match res {
-                            Ok((n, source)) => {
-                                let rx_now = Instant::now();
-                                let dest = self.sockets[idx].local_addr;
-                                self.handle_udp_packet(rx_now, source, dest, &recv_buf[..n], &mut next_rtc_timeout);
-                            }
-                            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                                break;
-                            }
-                            Err(_) => break,
+            // Receive all available datagrams from every ready UDP socket.
+            for idx in ready_sockets {
+                loop {
+                    let res = self.sockets[idx].socket.recv_from(&mut recv_buf);
+                    match res {
+                        Ok((n, source)) => {
+                            let rx_now = Instant::now();
+                            let dest = self.sockets[idx].local_addr;
+                            self.handle_udp_packet(
+                                rx_now,
+                                source,
+                                dest,
+                                &recv_buf[..n],
+                                &mut next_rtc_timeout,
+                            );
                         }
+                        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
             }
@@ -629,7 +553,7 @@ impl IoRunner {
         self.sockets.clear();
     }
 
-    fn compute_poll_timeout_ms(&self, now: Instant, next_rtc_timeout: Option<Instant>) -> libc::c_int {
+    fn compute_poll_timeout_ms(&self, now: Instant, next_rtc_timeout: Option<Instant>) -> i32 {
         let mut soonest = now + Duration::from_millis(250);
         if let Some(t) = next_rtc_timeout {
             soonest = soonest.min(t);
@@ -641,7 +565,7 @@ impl IoRunner {
             0
         } else {
             let ms = soonest.duration_since(now).as_millis();
-            (ms.max(1).min(250)) as libc::c_int
+            (ms.max(1).min(250)) as i32
         }
     }
 
@@ -677,9 +601,18 @@ impl IoRunner {
                     kind,
                     data,
                     is_binary,
-                } => {
-                    self.pending_dc_writes.push_back((kind, data, is_binary));
-                }
+                } => match kind {
+                    DataChannelKind::Unreliable => {
+                        // Cap unreliable queue so mouse moves always deliver fresh state.
+                        if self.pending_unreliable_dc.len() >= 32 {
+                            self.pending_unreliable_dc.pop_front();
+                        }
+                        self.pending_unreliable_dc.push_back((data, is_binary));
+                    }
+                    DataChannelKind::Reliable => {
+                        self.pending_reliable_dc.push_back((data, is_binary));
+                    }
+                },
                 Command::UpdateStream { max_bps, fps, hint } => {
                     let now = Instant::now();
                     if max_bps > 0 {
@@ -913,6 +846,9 @@ impl IoRunner {
             }
         }
 
+        self.remote_ice_ufrag = extract_sdp_attr(offer_sdp, "a=ice-ufrag:").unwrap_or_default();
+        self.remote_ice_pwd = extract_sdp_attr(offer_sdp, "a=ice-pwd:").unwrap_or_default();
+
         self.rtc = Some(rtc);
         self.negotiated = true;
         *next_rtc_timeout = self.drain_rtc_output();
@@ -926,12 +862,22 @@ impl IoRunner {
         offer_sdp: &str,
         next_rtc_timeout: &mut Option<Instant>,
     ) -> Result<String, String> {
+        let now = Instant::now();
         let Some(rtc) = self.rtc.as_mut() else {
             return Err("session not negotiated".to_string());
         };
         if !rtc.is_alive() {
             return Err("session closed".to_string());
         }
+
+        let new_ufrag = extract_sdp_attr(offer_sdp, "a=ice-ufrag:").unwrap_or_default();
+        let new_pwd = extract_sdp_attr(offer_sdp, "a=ice-pwd:").unwrap_or_default();
+        let is_ice_restart = (!self.remote_ice_ufrag.is_empty()
+            && !new_ufrag.is_empty()
+            && new_ufrag != self.remote_ice_ufrag)
+            || (!self.remote_ice_pwd.is_empty()
+                && !new_pwd.is_empty()
+                && new_pwd != self.remote_ice_pwd);
 
         let offer = SdpOffer::from_sdp_string(offer_sdp)
             .map_err(|e| format!("invalid renegotiation offer SDP: {e}"))?;
@@ -940,6 +886,16 @@ impl IoRunner {
             .accept_offer(offer)
             .map_err(|e| format!("renegotiate accept_offer failed: {e}"))?;
         let answer_str = answer.to_sdp_string();
+
+        if is_ice_restart {
+            self.remote_ice_ufrag = new_ufrag;
+            self.remote_ice_pwd = new_pwd;
+            // Give the restarted ICE path a clean liveness grace window and trigger an immediate IDR
+            // so the peer renders fresh frames the moment the switched path completes checks.
+            self.last_inbound_udp_at = Some(now);
+            self.ice_restarting_until = Some(now + Duration::from_secs(6));
+            self.awaiting_keyframe_after_drop = false;
+        }
 
         let ans_info = inspect_sdp(&answer_str);
         if ans_info.audio_active {
@@ -954,7 +910,12 @@ impl IoRunner {
         }
 
         *next_rtc_timeout = self.drain_rtc_output();
-        self.publish_stats(Instant::now());
+        if is_ice_restart {
+            if let Some(cb) = &self.callbacks.on_keyframe_request {
+                cb();
+            }
+        }
+        self.publish_stats(now);
         Ok(answer_str)
     }
 
@@ -1092,22 +1053,17 @@ impl IoRunner {
     }
 
     fn flush_pending_dc(&mut self, next_rtc_timeout: &mut Option<Instant>) {
-        if self.pending_dc_writes.is_empty() {
-            return;
-        }
-        while let Some((kind, data, is_binary)) = self.pending_dc_writes.front() {
-            let cid = match kind {
-                DataChannelKind::Reliable => self.reliable_dc.or(self.unreliable_dc),
-                DataChannelKind::Unreliable => self.unreliable_dc.or(self.reliable_dc),
-            };
-            let Some(cid) = cid else {
+        // Priority 1: Unreliable ("mouse") channel drains BEFORE large reliable ("input") messages
+        // to eliminate head-of-line blocking during 64 KiB+ clipboard transfers.
+        while let Some((data, is_binary)) = self.pending_unreliable_dc.front() {
+            let Some(cid) = self.unreliable_dc.or(self.reliable_dc) else {
                 break;
             };
             let Some(rtc) = self.rtc.as_mut() else {
                 break;
             };
             if !rtc.is_alive() {
-                self.pending_dc_writes.clear();
+                self.pending_unreliable_dc.clear();
                 break;
             }
             let write_res = if let Some(mut ch) = rtc.channel(cid) {
@@ -1117,7 +1073,40 @@ impl IoRunner {
             };
             match write_res {
                 Ok(true) => {
-                    self.pending_dc_writes.pop_front();
+                    self.pending_unreliable_dc.pop_front();
+                    *next_rtc_timeout = self.drain_rtc_output();
+                }
+                Ok(false) => {
+                    // Unreliable packet: drop stale head if SCTP buffer is momentarily saturated.
+                    self.pending_unreliable_dc.pop_front();
+                    break;
+                }
+                Err(_) => {
+                    self.pending_unreliable_dc.pop_front();
+                }
+            }
+        }
+
+        // Priority 2: Reliable ordered ("input") channel preserves strict FIFO ordering.
+        while let Some((data, is_binary)) = self.pending_reliable_dc.front() {
+            let Some(cid) = self.reliable_dc.or(self.unreliable_dc) else {
+                break;
+            };
+            let Some(rtc) = self.rtc.as_mut() else {
+                break;
+            };
+            if !rtc.is_alive() {
+                self.pending_reliable_dc.clear();
+                break;
+            }
+            let write_res = if let Some(mut ch) = rtc.channel(cid) {
+                ch.write(*is_binary, data)
+            } else {
+                break;
+            };
+            match write_res {
+                Ok(true) => {
+                    self.pending_reliable_dc.pop_front();
                     *next_rtc_timeout = self.drain_rtc_output();
                 }
                 Ok(false) => {
@@ -1125,7 +1114,7 @@ impl IoRunner {
                     break;
                 }
                 Err(_) => {
-                    self.pending_dc_writes.pop_front();
+                    self.pending_reliable_dc.pop_front();
                 }
             }
         }
@@ -1238,8 +1227,24 @@ impl IoRunner {
                 }
             }
             Event::IceConnectionStateChange(state) => {
-                if state == IceConnectionState::Disconnected && self.connected {
-                    self.fire_disconnected(1);
+                match state {
+                    IceConnectionState::Connected | IceConnectionState::Completed => {
+                        if self.ice_restarting_until.take().is_some() {
+                            self.last_inbound_udp_at = Some(now);
+                            if let Some(cb) = &self.callbacks.on_keyframe_request {
+                                cb();
+                            }
+                        }
+                    }
+                    IceConnectionState::Disconnected if self.connected => {
+                        let in_restart_grace = self
+                            .ice_restarting_until
+                            .is_some_and(|until| now < until);
+                        if !in_restart_grace {
+                            self.fire_disconnected(1);
+                        }
+                    }
+                    _ => {}
                 }
             }
             Event::Closed => {
@@ -1501,6 +1506,7 @@ impl IoRunner {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn test_rapid_create_destroy_zero_fd_leak() {
         let fd_count = || {
@@ -1524,6 +1530,16 @@ mod tests {
         assert!(
             after <= base + 1,
             "FD leak detected: base={base}, after={after}"
+        );
+    }
+
+    #[test]
+    fn test_extract_ice_credentials_detects_restart() {
+        let sdp1 = "v=0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:1111111111111111111111\r\n";
+        let sdp2 = "v=0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:2222222222222222222222\r\n";
+        assert_ne!(
+            extract_sdp_attr(sdp1, "a=ice-ufrag:"),
+            extract_sdp_attr(sdp2, "a=ice-ufrag:")
         );
     }
 }

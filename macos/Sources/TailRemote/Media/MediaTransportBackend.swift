@@ -83,6 +83,7 @@ protocol MediaTransportSession: AnyObject {
     @MainActor func renegotiateAudio(offerSDP: String) async throws -> String?
     @MainActor func updateStream(maxBitrateMbps: Int?, updateBitrate: Bool, fps: Int?) -> Bool
     @MainActor @discardableResult func sendDataChannelText(_ text: String) -> Bool
+    @MainActor @discardableResult func sendDataChannelData(_ data: Data, unreliable: Bool, isBinary: Bool) -> Bool
     @MainActor func snapshot() async -> MediaTransportSessionSnapshot
     @MainActor func stats(includeExtended: Bool) async -> [String: Any]
     @MainActor func close()
@@ -100,6 +101,15 @@ protocol MediaTransportSession: AnyObject {
 
 extension MediaTransportSession {
     func setPostStopSettle(_ active: Bool) {}
+
+    @MainActor
+    @discardableResult
+    func sendDataChannelData(_ data: Data, unreliable _: Bool, isBinary: Bool) -> Bool {
+        if !isBinary, let text = String(data: data, encoding: .utf8) {
+            return sendDataChannelText(text)
+        }
+        return false
+    }
 }
 
 protocol MediaTransportBackend: AnyObject {
@@ -109,7 +119,6 @@ protocol MediaTransportBackend: AnyObject {
     @MainActor func makeSession() throws -> any MediaTransportSession
 }
 
-#if !TAILREMOTE_RELEASE_APP
 enum MediaTransportRegistry {
     typealias BackendFactory = (_ useSystemAudioCapture: Bool) -> any MediaTransportBackend
 
@@ -159,4 +168,3 @@ enum MediaTransportRegistry {
         throw MediaError("Media backend '\(requested.rawValue)' is not registered.")
     }
 }
-#endif

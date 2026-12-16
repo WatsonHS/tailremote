@@ -15,8 +15,12 @@ for arg in "$@"; do
             ;;
     esac
 done
-sdk_version=$(xcrun --show-sdk-version)
+sdk_version=$(xcrun --sdk macosx --show-sdk-version)
 arch=${ARCH:-$(uname -m)}
+tailcore_lib="../tailcore/target/release/libtailcore_ffi.a"
+if [[ "${TAILCORE_REBUILD:-0}" == "1" || ! -f "$tailcore_lib" ]]; then
+    ../tailcore/build_macos.sh
+fi
 build_flags=(
   -Xlinker -platform_version -Xlinker macos -Xlinker 13.0 -Xlinker "$sdk_version"
 )
