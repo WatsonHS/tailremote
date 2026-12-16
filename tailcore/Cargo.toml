@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tailcore-proto",
+    "crates/tailcore-bwe",
+    "crates/tailcore-fec",
+    "crates/tailcore-webrtc",
+    "crates/tailcore-ffi",
+    "crates/tailcore-sim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tailcore-proto = { path = "crates/tailcore-proto" }
+tailcore-bwe = { path = "crates/tailcore-bwe" }
+tailcore-fec = { path = "crates/tailcore-fec" }
+tailcore-webrtc = { path = "crates/tailcore-webrtc" }
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"

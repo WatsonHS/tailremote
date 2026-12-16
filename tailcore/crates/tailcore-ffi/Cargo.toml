@@ -1,0 +1,14 @@
+[package]
+name = "tailcore-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "tailcore_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+tailcore-proto = { workspace = true }
+tailcore-webrtc = { workspace = true }
+libc = { workspace = true }

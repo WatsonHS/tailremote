@@ -1,0 +1,4 @@
+module CTailCore [system] {
+    header "tailcore.h"
+    export *
+}

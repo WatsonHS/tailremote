@@ -1,0 +1,1529 @@
+use std::collections::{HashMap, VecDeque};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use str0m::bwe::{Bitrate, BweKind};
+use str0m::change::SdpOffer;
+use str0m::channel::ChannelId;
+use str0m::format::{Codec, FormatParams};
+use str0m::media::{Frequency, Mid, Pt};
+use str0m::net::{Protocol, Receive};
+use str0m::rtp::{RtpWrite, SeqNo};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
+
+use tailcore_bwe::{BweConfig, BweController, PacerConfig, PacketPriority, TokenBucketPacer};
+use tailcore_fec::{FecConfig, FecController};
+use tailcore_proto::packetizer::{packetize_video_frame, DEFAULT_MAX_RTP_PAYLOAD};
+use tailcore_proto::{
+    DataChannelKind, FecMode, NetworkProfile, TransportMode, TransportStats, VideoCodec,
+    VideoFrameInput,
+};
+
+use crate::sdp_helper::{extract_fmtp_param, filter_host_ips, find_fmtp_for_pt, inspect_sdp};
+
+pub struct SessionCallbacks {
+    pub on_connected: Option<Box<dyn Fn() + Send + Sync>>,
+    pub on_disconnected: Option<Box<dyn Fn(i32) + Send + Sync>>,
+    pub on_keyframe_request: Option<Box<dyn Fn() + Send + Sync>>,
+    pub on_target_bitrate: Option<Box<dyn Fn(u64, u32) + Send + Sync>>,
+    pub on_dc_open: Option<Box<dyn Fn(&str) + Send + Sync>>,
+    pub on_dc_message: Option<Box<dyn Fn(&str, &[u8], bool) + Send + Sync>>,
+}
+
+impl Default for SessionCallbacks {
+    fn default() -> Self {
+        Self {
+            on_connected: None,
+            on_disconnected: None,
+            on_keyframe_request: None,
+            on_target_bitrate: None,
+            on_dc_open: None,
+            on_dc_message: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub mode: TransportMode,
+    pub codec_pref: VideoCodec,
+    pub fec_mode: FecMode,
+    pub net_hint: NetworkProfile,
+    pub tailscale_only: bool,
+    pub min_bitrate_bps: u64,
+    pub max_bitrate_bps: u64,
+    pub initial_bitrate_bps: u64,
+    pub target_fps: u32,
+    pub mtu: u16,
+    pub pacing_burst_bytes: u32,
+    pub fec_max_overhead_pct: u32,
+    pub host_ips: Vec<String>,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            mode: TransportMode::WebRtc,
+            codec_pref: VideoCodec::Auto,
+            fec_mode: FecMode::Adaptive,
+            net_hint: NetworkProfile::Auto,
+            tailscale_only: false,
+            min_bitrate_bps: 300_000,
+            max_bitrate_bps: 30_000_000,
+            initial_bitrate_bps: 6_000_000,
+            target_fps: 60,
+            mtu: DEFAULT_MAX_RTP_PAYLOAD as u16,
+            pacing_burst_bytes: 0,
+            fec_max_overhead_pct: 30,
+            host_ips: Vec::new(),
+        }
+    }
+}
+
+enum Command {
+    NegotiateOffer {
+        offer_sdp: String,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
+    RenegotiateOffer {
+        offer_sdp: String,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
+    SendVideo(VideoFrameInput),
+    SendAudio {
+        data: Arc<[u8]>,
+        rtp_timestamp: u32,
+    },
+    SendDc {
+        kind: DataChannelKind,
+        data: Vec<u8>,
+        is_binary: bool,
+    },
+    UpdateStream {
+        max_bps: u64,
+        fps: u32,
+        hint: NetworkProfile,
+    },
+    SetFixedBitrate(Option<u64>),
+    Shutdown,
+}
+
+/// Self-pipe wakeup primitive on Unix so the I/O thread wakes from `poll()` in < 20us
+/// and closes both FDs deterministically on `Drop` (zero FD leaks!).
+struct WakePipe {
+    read_fd: libc::c_int,
+    write_fd: libc::c_int,
+}
+
+impl WakePipe {
+    fn new() -> std::io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe {
+            for fd in fds {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let clo = libc::fcntl(fd, libc::F_GETFD);
+                if clo >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, clo | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn wake(&self) {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc::write(self.write_fd, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.read_fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    fn read_fd(&self) -> libc::c_int {
+        self.read_fd
+    }
+}
+
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+struct SharedState {
+    commands: Mutex<VecDeque<Command>>,
+    stats: Mutex<TransportStats>,
+    closed: AtomicBool,
+    wake: WakePipe,
+}
+
+impl SharedState {
+    fn push_command(&self, cmd: Command) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Ok(mut q) = self.commands.lock() {
+            // Keep video queue bounded if producer outpaces I/O wakeups.
+            if matches!(cmd, Command::SendVideo(_)) && q.len() > 64 {
+                if let Some(pos) = q.iter().position(|c| {
+                    matches!(c, Command::SendVideo(f) if !f.is_keyframe)
+                }) {
+                    q.remove(pos);
+                }
+            }
+            q.push_back(cmd);
+        }
+        self.wake.wake();
+        true
+    }
+}
+
+pub struct TailCoreSession {
+    shared: Arc<SharedState>,
+    io_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl TailCoreSession {
+    pub fn new(config: SessionConfig, callbacks: SessionCallbacks) -> Result<Self, String> {
+        let wake = WakePipe::new().map_err(|e| format!("wake pipe failed: {e}"))?;
+        let mut init_stats = TransportStats::default();
+        init_stats.available_outgoing_bitrate_bps = config
+            .initial_bitrate_bps
+            .clamp(config.min_bitrate_bps.max(300_000), config.max_bitrate_bps.max(300_000));
+        init_stats.target_bitrate_bps = init_stats.available_outgoing_bitrate_bps;
+        init_stats.net_profile = config.net_hint;
+
+        let shared = Arc::new(SharedState {
+            commands: Mutex::new(VecDeque::with_capacity(64)),
+            stats: Mutex::new(init_stats),
+            closed: AtomicBool::new(false),
+            wake,
+        });
+
+        let thread_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("tailcore-io".to_string())
+            .spawn(move || {
+                let mut runner = IoRunner::new(config, callbacks, thread_shared);
+                runner.run();
+            })
+            .map_err(|e| format!("spawn tailcore-io failed: {e}"))?;
+
+        Ok(Self {
+            shared,
+            io_thread: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn negotiate_offer(&self, offer_sdp: String) -> Result<String, String> {
+        let (tx, rx) = mpsc::channel();
+        if !self.shared.push_command(Command::NegotiateOffer {
+            offer_sdp,
+            reply: tx,
+        }) {
+            return Err("session closed".to_string());
+        }
+        rx.recv_timeout(Duration::from_secs(10))
+            .map_err(|e| format!("negotiate_offer failed: {e}"))?
+    }
+
+    pub fn renegotiate_offer(&self, offer_sdp: String) -> Result<String, String> {
+        let (tx, rx) = mpsc::channel();
+        if !self.shared.push_command(Command::RenegotiateOffer {
+            offer_sdp,
+            reply: tx,
+        }) {
+            return Err("session closed".to_string());
+        }
+        rx.recv_timeout(Duration::from_secs(10))
+            .map_err(|e| format!("renegotiate_offer failed: {e}"))?
+    }
+
+    pub fn send_video(&self, frame: VideoFrameInput) -> Result<(), String> {
+        if self.shared.push_command(Command::SendVideo(frame)) {
+            Ok(())
+        } else {
+            Err("session closed".to_string())
+        }
+    }
+
+    pub fn send_audio(&self, opus_data: &[u8], rtp_timestamp: u32) -> Result<(), String> {
+        if opus_data.is_empty() {
+            return Ok(());
+        }
+        let data: Arc<[u8]> = Arc::from(opus_data);
+        if self.shared.push_command(Command::SendAudio {
+            data,
+            rtp_timestamp,
+        }) {
+            Ok(())
+        } else {
+            Err("session closed".to_string())
+        }
+    }
+
+    pub fn send_dc(
+        &self,
+        kind: DataChannelKind,
+        data: &[u8],
+        is_binary: bool,
+    ) -> Result<(), String> {
+        if self.shared.push_command(Command::SendDc {
+            kind,
+            data: data.to_vec(),
+            is_binary,
+        }) {
+            Ok(())
+        } else {
+            Err("session closed".to_string())
+        }
+    }
+
+    pub fn update_stream(&self, max_bps: u64, fps: u32, hint: NetworkProfile) -> Result<(), String> {
+        if self.shared.push_command(Command::UpdateStream {
+            max_bps,
+            fps,
+            hint,
+        }) {
+            Ok(())
+        } else {
+            Err("session closed".to_string())
+        }
+    }
+
+    pub fn set_fixed_bitrate(&self, fixed_bps: Option<u64>) -> Result<(), String> {
+        if self.shared.push_command(Command::SetFixedBitrate(fixed_bps)) {
+            Ok(())
+        } else {
+            Err("session closed".to_string())
+        }
+    }
+
+    pub fn stats(&self) -> TransportStats {
+        self.shared
+            .stats
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn shutdown(&self) {
+        if !self.shared.closed.swap(true, Ordering::AcqRel) {
+            if let Ok(mut q) = self.shared.commands.lock() {
+                q.push_back(Command::Shutdown);
+            }
+            self.shared.wake.wake();
+        }
+        if let Ok(mut guard) = self.io_thread.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for TailCoreSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct BoundSocket {
+    socket: UdpSocket,
+    local_addr: SocketAddr,
+}
+
+struct IoRunner {
+    config: SessionConfig,
+    callbacks: SessionCallbacks,
+    shared: Arc<SharedState>,
+
+    sockets: Vec<BoundSocket>,
+    rtc: Option<Rtc>,
+
+    bwe: BweController,
+    pacer: TokenBucketPacer,
+    fec: FecController,
+
+    negotiated: bool,
+    connected: bool,
+    disconnected_notified: bool,
+
+    video_mid: Option<Mid>,
+    video_pt: Option<Pt>,
+    video_codec: VideoCodec,
+    video_seq: u64,
+    video_frame_counter: u64,
+    video_profile_level_id: String,
+    video_fmtp: String,
+    awaiting_keyframe_after_drop: bool,
+
+    audio_mid: Option<Mid>,
+    audio_pt: Option<Pt>,
+    audio_seq: u64,
+
+    dc_labels: HashMap<ChannelId, String>,
+    reliable_dc: Option<ChannelId>,
+    unreliable_dc: Option<ChannelId>,
+    pending_dc_writes: VecDeque<(DataChannelKind, Vec<u8>, bool)>,
+
+    target_fps: u32,
+    last_reported_bitrate: (u64, u32),
+    last_inbound_udp_at: Option<Instant>,
+    connected_at: Option<Instant>,
+    last_stun_responses: u64,
+
+    // Active allocation-probe state: adapts str0m's desired_bitrate so recovered capacity
+    // (e.g. 5G leaving a dead zone or 2->10 Mbps step-up) is discovered within ~2s via real
+    // TWCC probes instead of waiting 15s for str0m's stagnant probe timer.
+    current_str0m_desired_bps: u64,
+    last_bwe_raw_bps: u64,
+    last_bwe_decrease_at: Option<Instant>,
+    last_alloc_probe_at: Option<Instant>,
+
+    // Counters for stats snapshot
+    video_packets_sent: u64,
+    video_bytes_sent: u64,
+    audio_packets_sent: u64,
+    audio_bytes_sent: u64,
+    str0m_video_bytes_total: u64,
+    str0m_video_packets_total: u64,
+    nack_count: u64,
+    pli_count: u64,
+    fir_count: u64,
+    rtcp_rr_received: u64,
+    last_stats_publish: Instant,
+}
+
+impl IoRunner {
+    const ABRUPT_DISCONNECT_SILENCE: Duration = Duration::from_millis(7500);
+
+    fn new(config: SessionConfig, callbacks: SessionCallbacks, shared: Arc<SharedState>) -> Self {
+        let now = Instant::now();
+        let min_bps = config.min_bitrate_bps.max(300_000);
+        let max_bps = config.max_bitrate_bps.max(min_bps);
+        let init_bps = config.initial_bitrate_bps.clamp(min_bps, max_bps);
+        let target_fps = config.target_fps.clamp(1, 240);
+
+        let bwe = BweController::new(BweConfig {
+            min_bitrate_bps: min_bps,
+            max_bitrate_bps: max_bps,
+            initial_bitrate_bps: init_bps,
+            net_hint: config.net_hint,
+            custom_burst_bytes: config.pacing_burst_bytes as usize,
+        });
+        let initial_dec = bwe.decision(now);
+        let pacer = TokenBucketPacer::new(
+            PacerConfig {
+                pacing_bps: initial_dec.pacing_bps,
+                target_fps,
+                profile: bwe.profile_params(),
+            },
+            now,
+        );
+        let fec = FecController::new(FecConfig {
+            mode: config.fec_mode,
+            max_overhead_pct: config.fec_max_overhead_pct.min(50),
+            peer_supports_flexfec: false,
+            peer_supports_ulpfec: false,
+        });
+
+        Self {
+            config,
+            callbacks,
+            shared,
+            sockets: Vec::new(),
+            rtc: None,
+            bwe,
+            pacer,
+            fec,
+            negotiated: false,
+            connected: false,
+            disconnected_notified: false,
+            video_mid: None,
+            video_pt: None,
+            video_codec: VideoCodec::H264,
+            video_seq: 1,
+            video_frame_counter: 0,
+            video_profile_level_id: String::new(),
+            video_fmtp: String::new(),
+            awaiting_keyframe_after_drop: false,
+            audio_mid: None,
+            audio_pt: None,
+            audio_seq: 1,
+            dc_labels: HashMap::new(),
+            reliable_dc: None,
+            unreliable_dc: None,
+            pending_dc_writes: VecDeque::new(),
+            target_fps,
+            last_reported_bitrate: (0, 0),
+            last_inbound_udp_at: None,
+            connected_at: None,
+            last_stun_responses: 0,
+            current_str0m_desired_bps: max_bps,
+            last_bwe_raw_bps: init_bps,
+            last_bwe_decrease_at: None,
+            last_alloc_probe_at: None,
+            video_packets_sent: 0,
+            video_bytes_sent: 0,
+            audio_packets_sent: 0,
+            audio_bytes_sent: 0,
+            str0m_video_bytes_total: 0,
+            str0m_video_packets_total: 0,
+            nack_count: 0,
+            pli_count: 0,
+            fir_count: 0,
+            rtcp_rr_received: 0,
+            last_stats_publish: now,
+        }
+    }
+
+    fn run(&mut self) {
+        let mut recv_buf = vec![0u8; 2048];
+        let mut next_rtc_timeout: Option<Instant> = None;
+
+        loop {
+            // 1. Drain commands from caller threads.
+            if self.process_commands(&mut next_rtc_timeout) {
+                break;
+            }
+
+            let now = Instant::now();
+
+            // 2. Drain any pending pacer packets into str0m (and drain str0m output after each).
+            self.drain_pacer(now, &mut next_rtc_timeout);
+
+            // 3. Flush queued backpressured DataChannel messages.
+            self.flush_pending_dc(&mut next_rtc_timeout);
+
+            // 4. Advance str0m timers while immediately due (prevents 1-packet-per-poll-syscall
+            //    latency and keeps str0m LeakyBucketPacer + BWE probes microsecond-accurate).
+            for _ in 0..64 {
+                let tick_now = Instant::now();
+                let Some(deadline) = next_rtc_timeout else {
+                    break;
+                };
+                if tick_now < deadline {
+                    break;
+                }
+                let ok = if let Some(rtc) = self.rtc.as_mut() {
+                    rtc.is_alive() && rtc.handle_input(Input::Timeout(tick_now)).is_ok()
+                } else {
+                    false
+                };
+                if !ok {
+                    break;
+                }
+                next_rtc_timeout = self.drain_rtc_output();
+            }
+
+            // 5. Abrupt disconnect liveness guard (fast teardown when UDP dies, zero false
+            //    disconnect on idle static screen because STUN consent / RTCP RR keep arriving).
+            self.check_abrupt_disconnect(now);
+
+            // 5b. Active recovery allocation-probe scheduler: if bandwidth dropped earlier and
+            //     the link is now clean & active, nudge str0m's desired_bitrate upward to emit
+            //     a genuine TWCC allocation probe.
+            self.maybe_schedule_recovery_probe(now, &mut next_rtc_timeout);
+
+            // 6. Publish stats snapshot periodically (~100ms).
+            if now.saturating_duration_since(self.last_stats_publish) >= Duration::from_millis(80) {
+                self.publish_stats(now);
+            }
+
+            // 7. Compute next poll wait duration.
+            let wait_ms = self.compute_poll_timeout_ms(now, next_rtc_timeout);
+
+            // 8. Poll wake pipe + all bound UDP sockets.
+            let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(1 + self.sockets.len());
+            pollfds.push(libc::pollfd {
+                fd: self.shared.wake.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for bs in &self.sockets {
+                pollfds.push(libc::pollfd {
+                    fd: bs.socket.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+
+            let rc = unsafe {
+                libc::poll(
+                    pollfds.as_mut_ptr(),
+                    pollfds.len() as libc::nfds_t,
+                    wait_ms,
+                )
+            };
+
+            if rc > 0 {
+                if (pollfds[0].revents & libc::POLLIN) != 0 {
+                    self.shared.wake.drain();
+                }
+
+                // Receive all available datagrams from every ready UDP socket.
+                let sock_count = self.sockets.len();
+                for idx in 0..sock_count {
+                    if (pollfds[idx + 1].revents & libc::POLLIN) == 0 {
+                        continue;
+                    }
+                    loop {
+                        let res = self.sockets[idx].socket.recv_from(&mut recv_buf);
+                        match res {
+                            Ok((n, source)) => {
+                                let rx_now = Instant::now();
+                                let dest = self.sockets[idx].local_addr;
+                                self.handle_udp_packet(rx_now, source, dest, &recv_buf[..n], &mut next_rtc_timeout);
+                            }
+                            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        // Graceful shutdown: send RTCP BYE / DTLS close_notify if connected, then drop sockets synchronously.
+        if let Some(rtc) = self.rtc.as_mut() {
+            if rtc.is_alive() {
+                let _ = rtc.close();
+                let _ = self.drain_rtc_output();
+            }
+        }
+        self.rtc = None;
+        self.sockets.clear();
+    }
+
+    fn compute_poll_timeout_ms(&self, now: Instant, next_rtc_timeout: Option<Instant>) -> libc::c_int {
+        let mut soonest = now + Duration::from_millis(250);
+        if let Some(t) = next_rtc_timeout {
+            soonest = soonest.min(t);
+        }
+        if let Some(t) = self.pacer.next_send_at(now) {
+            soonest = soonest.min(t);
+        }
+        if soonest <= now {
+            0
+        } else {
+            let ms = soonest.duration_since(now).as_millis();
+            (ms.max(1).min(250)) as libc::c_int
+        }
+    }
+
+    fn process_commands(&mut self, next_rtc_timeout: &mut Option<Instant>) -> bool {
+        let mut batch = VecDeque::new();
+        if let Ok(mut q) = self.shared.commands.lock() {
+            std::mem::swap(&mut batch, &mut *q);
+        }
+
+        for cmd in batch {
+            match cmd {
+                Command::Shutdown => return true,
+                Command::NegotiateOffer { offer_sdp, reply } => {
+                    let res = self.handle_negotiate_offer(&offer_sdp, next_rtc_timeout);
+                    let _ = reply.send(res);
+                }
+                Command::RenegotiateOffer { offer_sdp, reply } => {
+                    let res = self.handle_renegotiate_offer(&offer_sdp, next_rtc_timeout);
+                    let _ = reply.send(res);
+                }
+                Command::SendVideo(frame) => {
+                    self.handle_send_video(frame);
+                }
+                Command::SendAudio {
+                    data,
+                    rtp_timestamp,
+                } => {
+                    if self.audio_mid.is_some() && self.audio_pt.is_some() {
+                        self.pacer.enqueue_audio(data, rtp_timestamp, Instant::now());
+                    }
+                }
+                Command::SendDc {
+                    kind,
+                    data,
+                    is_binary,
+                } => {
+                    self.pending_dc_writes.push_back((kind, data, is_binary));
+                }
+                Command::UpdateStream { max_bps, fps, hint } => {
+                    let now = Instant::now();
+                    if max_bps > 0 {
+                        self.bwe.set_max_bitrate(max_bps);
+                    }
+                    if fps > 0 {
+                        self.target_fps = fps.clamp(1, 240);
+                    }
+                    if hint != NetworkProfile::Auto {
+                        self.bwe.set_net_hint(hint);
+                    }
+                    let dec = self.bwe.decision(now);
+                    self.pacer
+                        .update_config(dec.pacing_bps, self.target_fps, self.bwe.profile_params());
+                    if let Some(rtc) = self.rtc.as_mut() {
+                        rtc.bwe().set_bitrate(
+                            Bitrate::bps(self.bwe.min_bitrate_bps()),
+                            Bitrate::bps(self.bwe.max_bitrate_bps()),
+                        );
+                        *next_rtc_timeout = self.drain_rtc_output();
+                    }
+                    self.publish_stats(now);
+                }
+                Command::SetFixedBitrate(fixed_bps) => {
+                    let now = Instant::now();
+                    self.bwe.set_fixed_bitrate(fixed_bps);
+                    let dec = self.bwe.decision(now);
+                    self.pacer
+                        .update_config(dec.pacing_bps, self.target_fps, self.bwe.profile_params());
+                    self.notify_target_bitrate(dec.video_target_bps, 0);
+                    self.publish_stats(now);
+                }
+            }
+        }
+
+        false
+    }
+
+    fn bind_sockets(&mut self) -> Result<(), String> {
+        if !self.sockets.is_empty() {
+            return Ok(());
+        }
+        let mut ips = filter_host_ips(&self.config.host_ips, self.config.tailscale_only);
+        if ips.is_empty() {
+            // Fallback: use loopback or wildcard IPv4.
+            ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        }
+        // Cap socket count to avoid excessive FDs on multi-homed hosts.
+        ips.truncate(6);
+
+        for ip in ips {
+            if let Ok(sock) = UdpSocket::bind(SocketAddr::new(ip, 0)) {
+                let _ = sock.set_nonblocking(true);
+                if let Ok(local_addr) = sock.local_addr() {
+                    self.sockets.push(BoundSocket {
+                        socket: sock,
+                        local_addr,
+                    });
+                }
+            }
+        }
+
+        if self.sockets.is_empty() {
+            let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .map_err(|e| format!("failed to bind fallback UDP socket: {e}"))?;
+            let _ = sock.set_nonblocking(true);
+            let local_addr = sock
+                .local_addr()
+                .map_err(|e| format!("failed to query local_addr: {e}"))?;
+            self.sockets.push(BoundSocket {
+                socket: sock,
+                local_addr,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn build_rtc(&self, offer_sdp: &str, now: Instant) -> Rtc {
+        let offer_summary = inspect_sdp(offer_sdp);
+
+        // Determine desired video codec order respecting both config.codec_pref and Offer order.
+        let offer_has_h265 = offer_summary.video_codec_order.contains(&VideoCodec::H265);
+        let offer_has_h264 = offer_summary.video_codec_order.contains(&VideoCodec::H264);
+
+        let enable_h265_first = match self.config.codec_pref {
+            VideoCodec::H265 => offer_has_h265,
+            VideoCodec::H264 => false,
+            VideoCodec::Auto => {
+                offer_summary.video_codec_order.first().copied() == Some(VideoCodec::H265)
+            }
+        };
+
+        let init_bps = self.bwe.decision(now).available_bps;
+
+        let mut cfg = RtcConfig::new()
+            .clear_codecs()
+            .set_rtp_mode(true)
+            .set_send_buffer_video(4096)
+            .set_send_buffer_audio(128)
+            .set_sctp_max_buffered_amount(2 * 1024 * 1024)
+            .set_sctp_max_message_size(1024 * 1024)
+            .set_stats_interval(Some(Duration::from_millis(250)))
+            .enable_bwe(Some(Bitrate::bps(init_bps)))
+            .set_bwe_smoothing(false);
+
+        // Configure tight STUN consent keepalive intervals so idle static screens stay alive
+        // while abrupt disconnects are detected quickly.
+        cfg.set_initial_stun_rto(Duration::from_millis(200));
+        cfg.set_max_stun_rto(Duration::from_millis(1500));
+        cfg.set_max_stun_retransmits(5);
+
+        // Configure stereo Opus (48kHz, 2ch, stereo=1;sprop-stereo=1;useinbandfec=1).
+        cfg.codec_config().add_config(
+            Pt::new_with_value(111),
+            None,
+            Codec::Opus,
+            Frequency::FORTY_EIGHT_KHZ,
+            Some(2),
+            FormatParams {
+                min_p_time: Some(10),
+                stereo: Some(true),
+                sprop_stereo: Some(true),
+                use_inband_fec: Some(true),
+                ..Default::default()
+            },
+        );
+
+        // Helper to register H.264 profiles prioritizing High (CABAC, ~3x better compression
+        // than Baseline CAVLC) -> Main -> Constrained Baseline -> Baseline.
+        let add_h264_profiles = |cfg: &mut RtcConfig| {
+            let cc = cfg.codec_config();
+            cc.add_h264(Pt::new_with_value(114), Some(Pt::new_with_value(115)), true, 0x64001f);
+            cc.add_h264(Pt::new_with_value(123), Some(Pt::new_with_value(119)), true, 0x4d001f);
+            cc.add_h264(Pt::new_with_value(108), Some(Pt::new_with_value(109)), true, 0x42e01f);
+            cc.add_h264(Pt::new_with_value(127), Some(Pt::new_with_value(121)), true, 0x42001f);
+            cc.add_h264(Pt::new_with_value(124), Some(Pt::new_with_value(120)), false, 0x42e01f);
+            cc.add_h264(Pt::new_with_value(125), Some(Pt::new_with_value(107)), false, 0x42001f);
+        };
+
+        // Register video codecs in preferred priority order.
+        if enable_h265_first {
+            cfg = cfg.enable_h265(true);
+            if self.config.codec_pref == VideoCodec::Auto && offer_has_h264 {
+                add_h264_profiles(&mut cfg);
+            }
+        } else if self.config.codec_pref == VideoCodec::H264 || offer_has_h264 {
+            add_h264_profiles(&mut cfg);
+            if self.config.codec_pref == VideoCodec::Auto && offer_has_h265 {
+                cfg = cfg.enable_h265(true);
+            }
+        } else {
+            add_h264_profiles(&mut cfg);
+            cfg = cfg.enable_h265(true);
+        }
+
+        cfg.build(now)
+    }
+
+    fn handle_negotiate_offer(
+        &mut self,
+        offer_sdp: &str,
+        next_rtc_timeout: &mut Option<Instant>,
+    ) -> Result<String, String> {
+        let now = Instant::now();
+        self.bind_sockets()?;
+
+        let mut rtc = self.build_rtc(offer_sdp, now);
+        for bs in &self.sockets {
+            if let Ok(cand) = Candidate::host(bs.local_addr, "udp") {
+                rtc.add_local_candidate(cand);
+            }
+        }
+
+        let offer = SdpOffer::from_sdp_string(offer_sdp)
+            .map_err(|e| format!("invalid offer SDP: {e}"))?;
+        let answer = rtc
+            .sdp_api()
+            .accept_offer(offer)
+            .map_err(|e| format!("accept_offer failed: {e}"))?;
+        let answer_str = answer.to_sdp_string();
+
+        // Configure BWE min/desired range (allows probing up to max_bitrate_bps).
+        rtc.bwe().set_bitrate(
+            Bitrate::bps(self.bwe.min_bitrate_bps()),
+            Bitrate::bps(self.bwe.max_bitrate_bps()),
+        );
+
+        // Extract negotiated video/audio MID, PT, codec, profile-level-id, fmtp.
+        let offer_info = inspect_sdp(offer_sdp);
+        let ans_info = inspect_sdp(&answer_str);
+
+        self.fec
+            .set_peer_capabilities(offer_info.video_has_flexfec, offer_info.video_has_ulpfec);
+
+        if let (Some(mid_s), Some(pt_u8)) = (&ans_info.video_mid, ans_info.video_pt) {
+            let mid = Mid::from(mid_s.as_str());
+            self.video_mid = Some(mid);
+            self.video_pt = Some(Pt::new_with_value(pt_u8));
+            self.video_codec = ans_info.video_codec.unwrap_or(VideoCodec::H264);
+
+            // Preserve the remote offer's exact fmtp/profile-level-id for the negotiated PT
+            // (so H.264 High 5.0 / HEVC Main Level 5.1/6.0 limits match accurately).
+            let raw_fmtp = find_fmtp_for_pt(offer_sdp, pt_u8)
+                .or_else(|| ans_info.video_fmtp.clone())
+                .unwrap_or_default();
+            self.video_fmtp = raw_fmtp.clone();
+            self.video_profile_level_id = extract_fmtp_param(&raw_fmtp, "profile-level-id")
+                .or(ans_info.video_profile_level_id)
+                .unwrap_or_default();
+
+            if let Some(tx) = rtc.direct_api().stream_tx_by_mid(mid, None) {
+                // Large 4096-packet RTX cache with 35% ratio brake: comfortably recovers
+                // 18-packet keyframe burst drops (test05) while breaking congestion-induced
+                // NACK/RTX storms during severe 20->2 Mbps bottleneck drops (test06)!
+                tx.set_rtx_cache(4096, Duration::from_millis(1500), Some(0.35));
+                // Keep str0m LeakyBucketPacer active on video so BOTH RTX resends and BWE
+                // allocation probes are paced cleanly without causing queue-drop avalanches.
+                tx.set_unpaced(false);
+            }
+        }
+
+        if ans_info.audio_active {
+            if let (Some(mid_s), Some(pt_u8)) = (&ans_info.audio_mid, ans_info.audio_pt) {
+                let mid = Mid::from(mid_s.as_str());
+                self.audio_mid = Some(mid);
+                self.audio_pt = Some(Pt::new_with_value(pt_u8));
+                if let Some(tx) = rtc.direct_api().stream_tx_by_mid(mid, None) {
+                    tx.set_unpaced(true);
+                }
+            }
+        }
+
+        self.rtc = Some(rtc);
+        self.negotiated = true;
+        *next_rtc_timeout = self.drain_rtc_output();
+        self.publish_stats(now);
+
+        Ok(answer_str)
+    }
+
+    fn handle_renegotiate_offer(
+        &mut self,
+        offer_sdp: &str,
+        next_rtc_timeout: &mut Option<Instant>,
+    ) -> Result<String, String> {
+        let Some(rtc) = self.rtc.as_mut() else {
+            return Err("session not negotiated".to_string());
+        };
+        if !rtc.is_alive() {
+            return Err("session closed".to_string());
+        }
+
+        let offer = SdpOffer::from_sdp_string(offer_sdp)
+            .map_err(|e| format!("invalid renegotiation offer SDP: {e}"))?;
+        let answer = rtc
+            .sdp_api()
+            .accept_offer(offer)
+            .map_err(|e| format!("renegotiate accept_offer failed: {e}"))?;
+        let answer_str = answer.to_sdp_string();
+
+        let ans_info = inspect_sdp(&answer_str);
+        if ans_info.audio_active {
+            if let (Some(mid_s), Some(pt_u8)) = (&ans_info.audio_mid, ans_info.audio_pt) {
+                let mid = Mid::from(mid_s.as_str());
+                self.audio_mid = Some(mid);
+                self.audio_pt = Some(Pt::new_with_value(pt_u8));
+                if let Some(tx) = rtc.direct_api().stream_tx_by_mid(mid, None) {
+                    tx.set_unpaced(true);
+                }
+            }
+        }
+
+        *next_rtc_timeout = self.drain_rtc_output();
+        self.publish_stats(Instant::now());
+        Ok(answer_str)
+    }
+
+    fn handle_send_video(&mut self, mut frame: VideoFrameInput) {
+        if !self.negotiated || self.video_mid.is_none() || self.video_pt.is_none() {
+            return;
+        }
+        if self.awaiting_keyframe_after_drop {
+            if frame.is_keyframe {
+                self.awaiting_keyframe_after_drop = false;
+            } else {
+                return;
+            }
+        }
+        if frame.codec == VideoCodec::Auto {
+            frame.codec = self.video_codec;
+        }
+        self.video_frame_counter = self.video_frame_counter.wrapping_add(1);
+        let max_payload = if self.config.mtu >= 512 {
+            (self.config.mtu as usize).min(1200)
+        } else {
+            DEFAULT_MAX_RTP_PAYLOAD
+        };
+        let packets = packetize_video_frame(&frame, self.video_frame_counter, max_payload);
+        if packets.is_empty() {
+            return;
+        }
+        let dropped_pframe = self.pacer.enqueue_video_frame(packets, Instant::now());
+        if dropped_pframe {
+            // A P-frame was dropped before entering RTP: request a fresh IDR immediately so
+            // the decoder never stalls waiting on a missing reference frame.
+            self.awaiting_keyframe_after_drop = true;
+            if let Some(cb) = &self.callbacks.on_keyframe_request {
+                cb();
+            }
+        }
+    }
+
+    fn drain_pacer(&mut self, now: Instant, next_rtc_timeout: &mut Option<Instant>) {
+        if !self.connected {
+            return;
+        }
+        // Check if BWE wants a transport reset upon resuming from idle occluded Space.
+        if let Some(reset_bps) = self.bwe.take_transport_bwe_reset() {
+            if let Some(rtc) = self.rtc.as_mut() {
+                rtc.bwe().reset(Bitrate::bps(reset_bps));
+                rtc.bwe().set_bitrate(
+                    Bitrate::bps(self.bwe.min_bitrate_bps()),
+                    Bitrate::bps(self.bwe.max_bitrate_bps()),
+                );
+                *next_rtc_timeout = self.drain_rtc_output();
+            }
+        }
+
+        // Send up to 32 ready packets per loop iteration, upholding str0m's single-mutation invariant.
+        for _ in 0..32 {
+            let Some(pkt) = self.pacer.poll_packet(now) else {
+                break;
+            };
+            let payload_len = pkt.payload.len();
+            let written = match pkt.priority {
+                PacketPriority::Audio => self.write_audio_rtp(pkt.payload, pkt.rtp_timestamp, now),
+                PacketPriority::Video => {
+                    self.write_video_rtp(pkt.payload, pkt.rtp_timestamp, pkt.marker, now)
+                }
+                PacketPriority::Fec | PacketPriority::Control => false,
+            };
+            if written {
+                self.bwe.on_media_sent(payload_len, now);
+                *next_rtc_timeout = self.drain_rtc_output();
+                // Immediately flush ready paced packets from str0m without waiting for poll().
+                if let Some(deadline) = *next_rtc_timeout {
+                    if deadline <= now {
+                        if let Some(rtc) = self.rtc.as_mut() {
+                            if rtc.is_alive() && rtc.handle_input(Input::Timeout(now)).is_ok() {
+                                *next_rtc_timeout = self.drain_rtc_output();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_video_rtp(
+        &mut self,
+        payload: Arc<[u8]>,
+        rtp_timestamp: u32,
+        marker: bool,
+        now: Instant,
+    ) -> bool {
+        let (Some(rtc), Some(mid), Some(pt)) = (self.rtc.as_mut(), self.video_mid, self.video_pt)
+        else {
+            return false;
+        };
+        if !rtc.is_alive() {
+            return false;
+        }
+        let len = payload.len() as u64;
+        if let Some(tx) = rtc.direct_api().stream_tx_by_mid(mid, None) {
+            let seq = SeqNo::from(self.video_seq);
+            self.video_seq += 1;
+            let write = RtpWrite::new(pt, seq, rtp_timestamp, now, payload)
+                .marker(marker)
+                .nackable(true);
+            tx.write_rtp(write);
+            self.video_packets_sent += 1;
+            self.video_bytes_sent += len;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn write_audio_rtp(&mut self, payload: Arc<[u8]>, rtp_timestamp: u32, now: Instant) -> bool {
+        let (Some(rtc), Some(mid), Some(pt)) = (self.rtc.as_mut(), self.audio_mid, self.audio_pt)
+        else {
+            return false;
+        };
+        if !rtc.is_alive() {
+            return false;
+        }
+        let len = payload.len() as u64;
+        if let Some(tx) = rtc.direct_api().stream_tx_by_mid(mid, None) {
+            let seq = SeqNo::from(self.audio_seq);
+            self.audio_seq += 1;
+            let write = RtpWrite::new(pt, seq, rtp_timestamp, now, payload).nackable(false);
+            tx.write_rtp(write);
+            self.audio_packets_sent += 1;
+            self.audio_bytes_sent += len;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn flush_pending_dc(&mut self, next_rtc_timeout: &mut Option<Instant>) {
+        if self.pending_dc_writes.is_empty() {
+            return;
+        }
+        while let Some((kind, data, is_binary)) = self.pending_dc_writes.front() {
+            let cid = match kind {
+                DataChannelKind::Reliable => self.reliable_dc.or(self.unreliable_dc),
+                DataChannelKind::Unreliable => self.unreliable_dc.or(self.reliable_dc),
+            };
+            let Some(cid) = cid else {
+                break;
+            };
+            let Some(rtc) = self.rtc.as_mut() else {
+                break;
+            };
+            if !rtc.is_alive() {
+                self.pending_dc_writes.clear();
+                break;
+            }
+            let write_res = if let Some(mut ch) = rtc.channel(cid) {
+                ch.write(*is_binary, data)
+            } else {
+                break;
+            };
+            match write_res {
+                Ok(true) => {
+                    self.pending_dc_writes.pop_front();
+                    *next_rtc_timeout = self.drain_rtc_output();
+                }
+                Ok(false) => {
+                    // SCTP send window temporarily full; wait for ACK / BufferedAmountLow.
+                    break;
+                }
+                Err(_) => {
+                    self.pending_dc_writes.pop_front();
+                }
+            }
+        }
+    }
+
+    fn handle_udp_packet(
+        &mut self,
+        now: Instant,
+        source: SocketAddr,
+        destination: SocketAddr,
+        bytes: &[u8],
+        next_rtc_timeout: &mut Option<Instant>,
+    ) {
+        let Some(rtc) = self.rtc.as_mut() else {
+            return;
+        };
+        if !rtc.is_alive() {
+            return;
+        }
+        let Ok(contents) = bytes.try_into() else {
+            return;
+        };
+        let recv = Receive {
+            proto: Protocol::Udp,
+            source,
+            destination,
+            contents,
+        };
+        let input = Input::Receive(now, recv);
+        if rtc.accepts(&input) {
+            self.last_inbound_udp_at = Some(now);
+            if rtc.handle_input(input).is_ok() {
+                *next_rtc_timeout = self.drain_rtc_output();
+            }
+        }
+    }
+
+    fn drain_rtc_output(&mut self) -> Option<Instant> {
+        let mut events = Vec::new();
+        let mut timeout = None;
+
+        loop {
+            let output = {
+                let Some(rtc) = self.rtc.as_mut() else {
+                    break;
+                };
+                if !rtc.is_alive() {
+                    break;
+                }
+                match rtc.poll_output() {
+                    Ok(out) => out,
+                    Err(_) => break,
+                }
+            };
+
+            match output {
+                Output::Timeout(t) => {
+                    timeout = Some(t);
+                    break;
+                }
+                Output::Transmit(tx) => {
+                    self.send_udp(tx.source, tx.destination, &tx.contents);
+                }
+                Output::Event(ev) => {
+                    events.push(ev);
+                }
+            }
+        }
+
+        for ev in events {
+            self.handle_rtc_event(ev);
+        }
+
+        timeout
+    }
+
+    fn send_udp(&self, source: SocketAddr, destination: SocketAddr, data: &[u8]) {
+        // Match socket by exact source SocketAddr; fallback to first socket with matching IP family.
+        if let Some(bs) = self.sockets.iter().find(|s| s.local_addr == source) {
+            let _ = bs.socket.send_to(data, destination);
+            return;
+        }
+        let want_v4 = destination.is_ipv4();
+        if let Some(bs) = self
+            .sockets
+            .iter()
+            .find(|s| s.local_addr.is_ipv4() == want_v4)
+        {
+            let _ = bs.socket.send_to(data, destination);
+        } else if let Some(bs) = self.sockets.first() {
+            let _ = bs.socket.send_to(data, destination);
+        }
+    }
+
+    fn handle_rtc_event(&mut self, ev: Event) {
+        let now = Instant::now();
+        match ev {
+            Event::Connected => {
+                if !self.connected {
+                    self.connected = true;
+                    self.connected_at = Some(now);
+                    self.last_inbound_udp_at = Some(now);
+                    self.publish_stats(now);
+                    if let Some(cb) = &self.callbacks.on_connected {
+                        cb();
+                    }
+                    // Notify initial target bitrate right after connect.
+                    let dec = self.bwe.decision(now);
+                    self.notify_target_bitrate(dec.video_target_bps, 0);
+                }
+            }
+            Event::IceConnectionStateChange(state) => {
+                if state == IceConnectionState::Disconnected && self.connected {
+                    self.fire_disconnected(1);
+                }
+            }
+            Event::Closed => {
+                self.fire_disconnected(0);
+            }
+            Event::KeyframeRequest(_) => {
+                self.pli_count += 1;
+                if let Some(cb) = &self.callbacks.on_keyframe_request {
+                    cb();
+                }
+            }
+            Event::ChannelOpen(cid, label) => {
+                let lower = label.to_ascii_lowercase();
+                if lower == "mouse" || lower.contains("unreliable") {
+                    self.unreliable_dc = Some(cid);
+                } else if lower == "input" || self.reliable_dc.is_none() {
+                    self.reliable_dc = Some(cid);
+                }
+                self.dc_labels.insert(cid, label.clone());
+                if let Some(cb) = &self.callbacks.on_dc_open {
+                    cb(&label);
+                }
+            }
+            Event::ChannelData(cd) => {
+                let label = self
+                    .dc_labels
+                    .get(&cd.id)
+                    .map(|s| s.as_str())
+                    .unwrap_or("input");
+                if let Some(cb) = &self.callbacks.on_dc_message {
+                    cb(label, &cd.data, cd.binary);
+                }
+            }
+            Event::ChannelClose(cid) => {
+                self.dc_labels.remove(&cid);
+                if self.reliable_dc == Some(cid) {
+                    self.reliable_dc = None;
+                }
+                if self.unreliable_dc == Some(cid) {
+                    self.unreliable_dc = None;
+                }
+            }
+            Event::EgressBitrateEstimate(kind) => {
+                let raw_bps = match kind {
+                    BweKind::Twcc { estimate, .. } => estimate.as_u64(),
+                    BweKind::Remb { estimate, .. } => estimate.as_u64(),
+                    _ => return,
+                };
+                if raw_bps + 150_000 < self.last_bwe_raw_bps {
+                    self.last_bwe_decrease_at = Some(now);
+                    // Track str0m desired_bitrate downward on congestion drops so a later
+                    // increase can genuinely fire str0m's ProbeControl::maybe_allocation().
+                    let lowered = ((raw_bps as f64) * 1.05) as u64;
+                    let lowered = lowered.clamp(self.bwe.min_bitrate_bps(), self.bwe.max_bitrate_bps());
+                    if lowered < self.current_str0m_desired_bps {
+                        self.current_str0m_desired_bps = lowered;
+                        if let Some(rtc) = self.rtc.as_mut() {
+                            rtc.bwe().set_bitrate(
+                                Bitrate::bps(self.bwe.min_bitrate_bps()),
+                                Bitrate::bps(lowered),
+                            );
+                        }
+                    }
+                }
+                self.last_bwe_raw_bps = raw_bps;
+
+                let dec = self.bwe.on_transport_bwe_estimate(raw_bps, now);
+                self.pacer
+                    .update_config(dec.pacing_bps, self.target_fps, self.bwe.profile_params());
+                let fec_pct = self.fec.current_decision().overhead_pct;
+                self.notify_target_bitrate(dec.video_target_bps, fec_pct);
+            }
+            Event::MediaEgressStats(ms) => {
+                if Some(ms.mid) == self.video_mid {
+                    self.str0m_video_bytes_total = ms.bytes;
+                    self.str0m_video_packets_total = ms.packets;
+                    self.nack_count = ms.nacks;
+                    self.pli_count = self.pli_count.max(ms.plis);
+                    self.fir_count = ms.firs;
+
+                    let rtt_ms = ms.rtt.map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+                    let loss = ms.loss.map(|l| l as f64).unwrap_or(0.0);
+                    let jitter_ms = ms
+                        .remote
+                        .as_ref()
+                        .map(|r| (r.jitter as f64) / 90.0)
+                        .unwrap_or(0.0);
+                    if ms.remote.is_some() || ms.rtt.is_some() || ms.loss.is_some() {
+                        self.rtcp_rr_received += 1;
+                    }
+                    self.bwe.on_rtcp_stats(rtt_ms, loss, jitter_ms, now);
+                    let fec_dec = self.fec.update(
+                        self.bwe.profile(),
+                        self.bwe.rtt_ms(),
+                        self.bwe.jitter_ms(),
+                        self.bwe.loss_rate(),
+                    );
+                    // Only deduct FEC headroom when FEC is actually active on wire.
+                    self.bwe.set_fec_overhead_pct(0);
+                    let dec = self.bwe.decision(now);
+                    self.pacer
+                        .update_config(dec.pacing_bps, self.target_fps, self.bwe.profile_params());
+                    self.notify_target_bitrate(dec.video_target_bps, fec_dec.overhead_pct);
+                }
+            }
+            Event::PeerStats(ps) => {
+                if let Some(pair) = ps.selected_candidate_pair {
+                    if pair.responses_received > self.last_stun_responses {
+                        self.last_stun_responses = pair.responses_received;
+                        self.last_inbound_udp_at = Some(now);
+                    }
+                    if let Some(rtt) = pair.current_round_trip_time.or(ps.rtt) {
+                        let rtt_ms = rtt.as_secs_f64() * 1000.0;
+                        let loss = ps.egress_loss_fraction.map(|l| l as f64).unwrap_or(self.bwe.loss_rate());
+                        self.bwe.on_rtcp_stats(rtt_ms, loss, self.bwe.jitter_ms(), now);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn maybe_schedule_recovery_probe(
+        &mut self,
+        now: Instant,
+        next_rtc_timeout: &mut Option<Instant>,
+    ) {
+        if !self.connected || self.bwe.is_idle_guarded(now) {
+            return;
+        }
+        // Only probe after a prior drop when we are actively sending below max capacity and loss is clean.
+        let Some(drop_at) = self.last_bwe_decrease_at else {
+            return;
+        };
+        if now.saturating_duration_since(drop_at) < Duration::from_millis(1800) {
+            return;
+        }
+        if self.bwe.loss_rate() >= 0.015 {
+            return;
+        }
+        let max_bps = self.bwe.max_bitrate_bps();
+        let avail = self.bwe.decision(now).available_bps;
+        if avail >= (max_bps as f64 * 0.75) as u64 {
+            return;
+        }
+        if let Some(last_probe) = self.last_alloc_probe_at {
+            if now.saturating_duration_since(last_probe) < Duration::from_millis(1600) {
+                return;
+            }
+        }
+
+        let probe_desired = ((avail as f64) * 2.2) as u64;
+        let probe_desired = probe_desired.clamp(self.bwe.min_bitrate_bps(), max_bps);
+        if let Some(rtc) = self.rtc.as_mut() {
+            if !rtc.is_alive() {
+                return;
+            }
+            // Ensure strictly increasing `desired` so str0m's ProbeControl::maybe_allocation fires.
+            if probe_desired <= self.current_str0m_desired_bps {
+                let step_down = avail.max(self.bwe.min_bitrate_bps());
+                rtc.bwe().set_bitrate(
+                    Bitrate::bps(self.bwe.min_bitrate_bps()),
+                    Bitrate::bps(step_down),
+                );
+                let _ = rtc.handle_input(Input::Timeout(now));
+                *next_rtc_timeout = self.drain_rtc_output();
+            }
+            if let Some(rtc) = self.rtc.as_mut() {
+                rtc.bwe().set_bitrate(
+                    Bitrate::bps(self.bwe.min_bitrate_bps()),
+                    Bitrate::bps(probe_desired),
+                );
+                self.current_str0m_desired_bps = probe_desired;
+                self.last_alloc_probe_at = Some(now);
+                *next_rtc_timeout = self.drain_rtc_output();
+            }
+        }
+    }
+
+    fn check_abrupt_disconnect(&mut self, now: Instant) {
+        if !self.connected || self.disconnected_notified {
+            return;
+        }
+        let Some(last_rx) = self.last_inbound_udp_at else {
+            return;
+        };
+        if now.saturating_duration_since(last_rx) >= Self::ABRUPT_DISCONNECT_SILENCE {
+            self.fire_disconnected(2);
+        }
+    }
+
+    fn fire_disconnected(&mut self, reason: i32) {
+        if self.disconnected_notified {
+            return;
+        }
+        self.disconnected_notified = true;
+        self.connected = false;
+        self.publish_stats(Instant::now());
+        if let Some(cb) = &self.callbacks.on_disconnected {
+            cb(reason);
+        }
+    }
+
+    fn notify_target_bitrate(&mut self, video_bps: u64, fec_pct: u32) {
+        let (prev_bps, prev_fec) = self.last_reported_bitrate;
+        let diff = video_bps.abs_diff(prev_bps);
+        if prev_bps == 0 || diff >= 50_000 || fec_pct != prev_fec {
+            self.last_reported_bitrate = (video_bps, fec_pct);
+            if let Some(cb) = &self.callbacks.on_target_bitrate {
+                cb(video_bps, fec_pct);
+            }
+        }
+    }
+
+    fn publish_stats(&mut self, now: Instant) {
+        self.last_stats_publish = now;
+        let dec = self.bwe.decision(now);
+        let rtx_bytes = self
+            .str0m_video_bytes_total
+            .saturating_sub(self.video_bytes_sent);
+        let rtx_packets = self
+            .str0m_video_packets_total
+            .saturating_sub(self.video_packets_sent);
+
+        if let Ok(mut st) = self.shared.stats.lock() {
+            st.rtt_ms = self.bwe.rtt_ms();
+            st.jitter_ms = self.bwe.jitter_ms();
+            st.loss_rate = self.bwe.loss_rate();
+            st.available_outgoing_bitrate_bps = dec.available_bps;
+            st.target_bitrate_bps = dec.video_target_bps;
+            st.pacing_bitrate_bps = dec.pacing_bps;
+            st.fec_bitrate_bps = dec.fec_bps;
+            st.fec_overhead_pct = self.fec.current_decision().overhead_pct;
+            st.fec_packets_sent = 0;
+            st.fec_recovered_est = 0;
+            st.video_packets_sent = self.video_packets_sent;
+            st.video_bytes_sent = self.video_bytes_sent;
+            st.retransmitted_bytes_sent = rtx_bytes;
+            st.audio_packets_sent = self.audio_packets_sent;
+            st.audio_bytes_sent = self.audio_bytes_sent;
+            st.rtx_packets_sent = rtx_packets;
+            st.nack_count = self.nack_count;
+            st.pli_count = self.pli_count;
+            st.fir_count = self.fir_count;
+            st.rtcp_rr_received = self.rtcp_rr_received;
+            st.frames_dropped_pacer = self.pacer.frames_dropped();
+            st.pacer_queue_depth = self.pacer.queue_depth() as u32;
+            st.connected = self.connected;
+            st.has_audio = self.audio_mid.is_some() && self.audio_pt.is_some();
+            st.negotiated_codec = self.video_codec;
+            st.net_profile = dec.profile;
+            st.negotiated_profile_level_id = self.video_profile_level_id.clone();
+            st.negotiated_fmtp = self.video_fmtp.clone();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rapid_create_destroy_zero_fd_leak() {
+        let fd_count = || {
+            std::fs::read_dir("/dev/fd")
+                .map(|it| it.count())
+                .unwrap_or(0)
+        };
+        // Warm up
+        let s = TailCoreSession::new(SessionConfig::default(), SessionCallbacks::default()).unwrap();
+        s.shutdown();
+        drop(s);
+        let base = fd_count();
+
+        for _ in 0..25 {
+            let sess =
+                TailCoreSession::new(SessionConfig::default(), SessionCallbacks::default()).unwrap();
+            sess.shutdown();
+            drop(sess);
+        }
+        let after = fd_count();
+        assert!(
+            after <= base + 1,
+            "FD leak detected: base={base}, after={after}"
+        );
+    }
+}

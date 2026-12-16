@@ -7,3 +7,4 @@ macos/dist/
 __pycache__/
 dist/
 tailrtc/.deps/
+tailcore/target/

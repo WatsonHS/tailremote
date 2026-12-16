@@ -36,6 +36,20 @@ let tailrtcRoot = URL(fileURLWithPath: #filePath)
     .standardizedFileURL
     .path
 
+let tailcoreRoot = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .appendingPathComponent("tailcore")
+    .standardizedFileURL
+    .path
+
+let tailcoreLibCandidates = [
+    "\(tailcoreRoot)/target/release/libtailcore_ffi.a",
+    "\(tailcoreRoot)/target/debug/libtailcore_ffi.a"
+]
+let tailcoreStaticLib = tailcoreLibCandidates.first(where: { FileManager.default.fileExists(atPath: $0) })
+    ?? "\(tailcoreRoot)/target/release/libtailcore_ffi.a"
+
 func isMbedTLS3Prefix(_ prefix: String) -> Bool {
     let fm = FileManager.default
     let buildInfoPath = "\(prefix)/include/mbedtls/build_info.h"
@@ -95,9 +109,20 @@ packageTargets.append(contentsOf: [
             .linkedFramework("CoreFoundation")
         ]
     ),
+    .target(
+        name: "CTailCore",
+        cSettings: [
+            .unsafeFlags(["-I\(tailcoreRoot)/include"])
+        ],
+        linkerSettings: [
+            .unsafeFlags([tailcoreStaticLib]),
+            .linkedFramework("Security"),
+            .linkedFramework("CoreFoundation")
+        ]
+    ),
     .target(name: "RTCAudioDeviceSupport", dependencies: [webrtcDep]),
     .target(name: "VirtualDisplay", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
-    .executableTarget(name: "TailRemote", dependencies: ["CTailRTC", "VirtualDisplay"]),
+    .executableTarget(name: "TailRemote", dependencies: ["CTailRTC", "CTailCore", "VirtualDisplay"]),
     .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"]),
     .testTarget(name: "MediaTransportTests", dependencies: ["TailRemote", "RTCAudioDeviceSupport", webrtcDep])
 ])

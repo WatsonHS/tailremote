@@ -1,0 +1,12 @@
+[package]
+name = "tailcore-webrtc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tailcore-proto = { workspace = true }
+tailcore-bwe = { workspace = true }
+tailcore-fec = { workspace = true }
+str0m = { workspace = true }
+libc = { workspace = true }

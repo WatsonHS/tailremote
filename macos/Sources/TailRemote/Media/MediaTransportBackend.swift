@@ -3,6 +3,7 @@ import Foundation
 
 enum MediaTransportBackendKind: String, Sendable {
     case tailrtc = "tailrtc"
+    case tailcore = "tailcore"
 }
 
 struct MediaTransportOfferOptions {
@@ -116,6 +117,9 @@ enum MediaTransportRegistry {
     private static var factories: [MediaTransportBackendKind: BackendFactory] = [
         .tailrtc: { useSystemAudioCapture in
             TailRTCBackend(useSystemAudioCapture: useSystemAudioCapture)
+        },
+        .tailcore: { useSystemAudioCapture in
+            TailCoreBackend(useSystemAudioCapture: useSystemAudioCapture)
         }
     ]
 

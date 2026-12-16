@@ -273,9 +273,10 @@ extension MediaTransportTests {
 
     @MainActor
     func test07_LifecycleSequentialConcurrentAndEnvSwitch() async throws {
-        // Verify runtime env switch hook defaults to tailrtc and recognizes the lite alias.
+        // Verify runtime env switch hook defaults to tailrtc and recognizes tailcore & lite aliases.
         XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: [:]), .tailrtc)
         XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "tailrtc"]), .tailrtc)
+        XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "tailcore"]), .tailcore)
         XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "lite"]), .tailrtc)
         XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "invalid"]), .tailrtc)
 
@@ -475,7 +476,7 @@ extension MediaTransportTests {
 
     @MainActor
     func test09_StatsReportsAvgEncodeMsAndTotalEncodeTime() async throws {
-        try XCTSkipIf(Self.backend?.kind != .tailrtc, "avgEncodeMs is emitted by TailRTCBackend")
+        try XCTSkipIf(Self.backend?.kind != .tailrtc && Self.backend?.kind != .tailcore, "avgEncodeMs is emitted by TailRTC/TailCore backends")
         let harness = try await makeConnectedHarness(codec: "H264", fps: 30, maxBitrateMbps: 10)
         let feed = startVideoFeed(session: harness.session, width: 1280, height: 720, fps: 30)
         defer {
@@ -501,7 +502,7 @@ extension MediaTransportTests {
 
     @MainActor
     func test10_AbruptDisconnectTearsDownFastWhileIdleStaticScreenStaysAlive() async throws {
-        try XCTSkipIf(Self.backend?.kind != .tailrtc, "liveness watchdog is TailRTCBackend-specific")
+        try XCTSkipIf(Self.backend?.kind != .tailrtc && Self.backend?.kind != .tailcore, "liveness watchdog is TailRTC/TailCore-specific")
         let harness = try await makeConnectedHarness(codec: "H264", fps: 30, maxBitrateMbps: 10)
         let disconnected = LockedFlag()
         harness.session.onDisconnected = {

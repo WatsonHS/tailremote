@@ -1,0 +1,310 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use tailcore_proto::VideoCodec;
+
+/// Parsed metadata from an SDP offer or answer.
+#[derive(Debug, Clone, Default)]
+pub struct SdpMediaSummary {
+    pub video_mid: Option<String>,
+    pub video_codec_order: Vec<VideoCodec>,
+    pub video_pt: Option<u8>,
+    pub video_codec: Option<VideoCodec>,
+    pub video_profile_level_id: Option<String>,
+    pub video_fmtp: Option<String>,
+    pub video_has_flexfec: bool,
+    pub video_has_ulpfec: bool,
+    pub video_has_red: bool,
+
+    pub audio_mid: Option<String>,
+    pub audio_pt: Option<u8>,
+    pub audio_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Session,
+    Video,
+    Audio,
+    Application,
+    Other,
+}
+
+/// Inspect an SDP string (Offer or Answer) to extract codec preference order, negotiated PT,
+/// `profile-level-id`, raw `fmtp`, FEC capability flags, and audio m-line presence.
+pub fn inspect_sdp(sdp: &str) -> SdpMediaSummary {
+    let mut summary = SdpMediaSummary::default();
+    let mut section = Section::Session;
+
+    let mut video_m_pts: Vec<u8> = Vec::new();
+    let mut video_rtpmap: HashMap<u8, String> = HashMap::new();
+    let mut video_fmtp: HashMap<u8, String> = HashMap::new();
+    let mut video_disabled = false;
+
+    let mut audio_m_pts: Vec<u8> = Vec::new();
+    let mut audio_rtpmap: HashMap<u8, String> = HashMap::new();
+    let mut audio_disabled = false;
+    let mut audio_inactive = false;
+
+    for raw_line in sdp.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("m=") {
+            let mut parts = rest.split_whitespace();
+            let kind = parts.next().unwrap_or("");
+            let port: u16 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+            let _proto = parts.next();
+            match kind {
+                "video" => {
+                    section = Section::Video;
+                    video_disabled = port == 0 && video_m_pts.is_empty();
+                    if video_m_pts.is_empty() {
+                        video_m_pts = parts.filter_map(|p| p.parse::<u8>().ok()).collect();
+                    }
+                }
+                "audio" => {
+                    section = Section::Audio;
+                    audio_disabled = port == 0;
+                    audio_m_pts = parts.filter_map(|p| p.parse::<u8>().ok()).collect();
+                    audio_inactive = false;
+                }
+                "application" => {
+                    section = Section::Application;
+                }
+                _ => {
+                    section = Section::Other;
+                }
+            }
+            continue;
+        }
+
+        match section {
+            Section::Video => {
+                if let Some(mid) = line.strip_prefix("a=mid:") {
+                    if summary.video_mid.is_none() {
+                        summary.video_mid = Some(mid.trim().to_string());
+                    }
+                } else if let Some(rtpmap) = line.strip_prefix("a=rtpmap:") {
+                    if let Some((pt_str, codec_str)) = rtpmap.split_once(' ') {
+                        if let Ok(pt) = pt_str.parse::<u8>() {
+                            let name = codec_str
+                                .split('/')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            if name == "flexfec-03" {
+                                summary.video_has_flexfec = true;
+                            } else if name == "ulpfec" {
+                                summary.video_has_ulpfec = true;
+                            } else if name == "red" {
+                                summary.video_has_red = true;
+                            }
+                            video_rtpmap.insert(pt, name);
+                        }
+                    }
+                } else if let Some(fmtp) = line.strip_prefix("a=fmtp:") {
+                    if let Some((pt_str, params)) = fmtp.split_once(' ') {
+                        if let Ok(pt) = pt_str.parse::<u8>() {
+                            video_fmtp.insert(pt, params.trim().to_string());
+                        }
+                    }
+                } else if line == "a=inactive" {
+                    video_disabled = true;
+                }
+            }
+            Section::Audio => {
+                if let Some(mid) = line.strip_prefix("a=mid:") {
+                    summary.audio_mid = Some(mid.trim().to_string());
+                } else if let Some(rtpmap) = line.strip_prefix("a=rtpmap:") {
+                    if let Some((pt_str, codec_str)) = rtpmap.split_once(' ') {
+                        if let Ok(pt) = pt_str.parse::<u8>() {
+                            let name = codec_str
+                                .split('/')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            audio_rtpmap.insert(pt, name);
+                        }
+                    }
+                } else if line == "a=inactive" {
+                    audio_inactive = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !video_disabled {
+        for &pt in &video_m_pts {
+            let Some(name) = video_rtpmap.get(&pt) else {
+                continue;
+            };
+            let codec = match name.as_str() {
+                "h264" => Some(VideoCodec::H264),
+                "h265" | "hevc" => Some(VideoCodec::H265),
+                _ => None,
+            };
+            if let Some(c) = codec {
+                if !summary.video_codec_order.contains(&c) {
+                    summary.video_codec_order.push(c);
+                }
+                if summary.video_pt.is_none() {
+                    summary.video_pt = Some(pt);
+                    summary.video_codec = Some(c);
+                    if let Some(fmtp) = video_fmtp.get(&pt) {
+                        summary.video_fmtp = Some(fmtp.clone());
+                        if let Some(plid) = extract_fmtp_param(fmtp, "profile-level-id") {
+                            summary.video_profile_level_id = Some(plid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !audio_disabled && !audio_inactive && summary.audio_mid.is_some() {
+        for &pt in &audio_m_pts {
+            if let Some(name) = audio_rtpmap.get(&pt) {
+                if name == "opus" {
+                    summary.audio_pt = Some(pt);
+                    summary.audio_active = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    summary
+}
+
+pub fn extract_fmtp_param(fmtp: &str, key: &str) -> Option<String> {
+    let key_lower = key.to_ascii_lowercase();
+    for pair in fmtp.split(';') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.trim().to_ascii_lowercase() == key_lower {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract the exact raw fmtp string for a given payload type from an SDP (preserves peer's exact
+/// H.264 profile-level-id or H.265 profile-id/tier-flag/level-id values).
+pub fn find_fmtp_for_pt(sdp: &str, target_pt: u8) -> Option<String> {
+    let prefix = format!("a=fmtp:{target_pt} ");
+    for raw_line in sdp.lines() {
+        let line = raw_line.trim();
+        if let Some(params) = line.strip_prefix(&prefix) {
+            let trimmed = params.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if `ip` is in Tailscale's CGNAT IPv4 range (`100.64.0.0/10`) or Tailscale ULA IPv6 (`fd7a:115c:a1e0::/48`).
+pub fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_tailscale_v4(v4),
+        IpAddr::V6(v6) => is_tailscale_v6(v6),
+    }
+}
+
+fn is_tailscale_v4(v4: Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    oct[0] == 100 && (oct[1] & 0xC0) == 64
+}
+
+fn is_tailscale_v6(v6: Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
+}
+
+/// Filter candidate host IPs according to `tailscale_only` policy while deduplicating.
+pub fn filter_host_ips(raw_ips: &[String], tailscale_only: bool) -> Vec<IpAddr> {
+    let mut parsed = Vec::new();
+    for s in raw_ips {
+        let trimmed = s.trim();
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            if ip.is_unspecified() {
+                continue;
+            }
+            if tailscale_only && !is_tailscale_ip(ip) {
+                continue;
+            }
+            if !parsed.contains(&ip) {
+                parsed.push(ip);
+            }
+        }
+    }
+    parsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_inspect_h265_preferred_offer() {
+        let sdp = "\
+v=0\r\n\
+o=- 1 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 102 103 96 97 116 117 49\r\n\
+a=mid:0\r\n\
+a=recvonly\r\n\
+a=rtpmap:102 H265/90000\r\n\
+a=fmtp:102 level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST\r\n\
+a=rtpmap:103 rtx/90000\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032\r\n\
+a=rtpmap:97 rtx/90000\r\n\
+a=rtpmap:116 red/90000\r\n\
+a=rtpmap:117 ulpfec/90000\r\n\
+a=rtpmap:49 flexfec-03/90000\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+a=mid:1\r\n\
+a=recvonly\r\n\
+a=rtpmap:111 opus/48000/2\r\n";
+
+        let info = inspect_sdp(sdp);
+        assert_eq!(info.video_mid.as_deref(), Some("0"));
+        assert_eq!(info.video_codec_order, vec![VideoCodec::H265, VideoCodec::H264]);
+        assert_eq!(info.video_pt, Some(102));
+        assert_eq!(info.video_codec, Some(VideoCodec::H265));
+        assert!(info.video_has_flexfec);
+        assert!(info.video_has_ulpfec);
+        assert!(info.video_has_red);
+        assert_eq!(info.audio_mid.as_deref(), Some("1"));
+        assert_eq!(info.audio_pt, Some(111));
+        assert!(info.audio_active);
+    }
+
+    #[test]
+    fn test_tailscale_ip_filter() {
+        let ips = vec![
+            "192.168.100.10".to_string(),
+            "100.101.202.5".to_string(),
+            "fd7a:115c:a1e0::1234".to_string(),
+            "127.0.0.1".to_string(),
+        ];
+        let ts_only = filter_host_ips(&ips, true);
+        assert_eq!(ts_only.len(), 2);
+        assert!(ts_only.contains(&"100.101.202.5".parse::<IpAddr>().unwrap()));
+        assert!(ts_only.contains(&"fd7a:115c:a1e0::1234".parse::<IpAddr>().unwrap()));
+
+        let all = filter_host_ips(&ips, false);
+        assert_eq!(all.len(), 4);
+    }
+}
