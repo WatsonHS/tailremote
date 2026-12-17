@@ -424,7 +424,7 @@ final class TailCoreSession: MediaTransportSession {
             cfg.codec_pref = codecPref
             cfg.fec_mode = TAILCORE_FEC_ADAPTIVE
             cfg.net_hint = TAILCORE_NET_AUTO
-            cfg.tailscale_only = options.direct ? 0 : 1
+            cfg.tailscale_only = (options.direct || options.allowDirectCandidates) ? 0 : 1
             cfg.min_bitrate_bps = UInt64(fixedBps ?? 300_000)
             cfg.max_bitrate_bps = UInt64(fixedBps ?? capBps)
             cfg.initial_bitrate_bps = UInt64(initialBitrateBps)
@@ -470,6 +470,35 @@ final class TailCoreSession: MediaTransportSession {
             throw MediaError("TailCore failed to negotiate SDP offer (rc=\(rc)).")
         }
         let answerSDP = String(cString: answerBuf)
+
+        var hostNatInfo: DirectNatInfo?
+        if options.direct || options.allowDirectCandidates {
+            var rawNat = tailcore_nat_info_t()
+            if tailcore_get_nat_info(handle, &rawNat) == 0, rawNat.valid != 0, rawNat.base_port > 0 {
+                let pubIP = withUnsafePointer(to: &rawNat.public_ip) { ptr -> String in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: 46) { String(cString: $0) }
+                }
+                if !pubIP.isEmpty {
+                    hostNatInfo = DirectNatInfo(
+                        publicIP: pubIP,
+                        basePort: Int(rawNat.base_port),
+                        stride: Int(rawNat.stride),
+                        isSymmetric: rawNat.is_symmetric != 0
+                    )
+                }
+            }
+            if let hint = options.peerPunchHint {
+                _ = hint.publicIP.withCString { ipPtr in
+                    tailcore_start_symmetric_punch(
+                        handle,
+                        ipPtr,
+                        UInt16(clamping: hint.basePort),
+                        Int32(clamping: hint.stride),
+                        hint.isSymmetric ? 1 : 0
+                    )
+                }
+            }
+        }
 
         var st = tailcore_stats_t()
         _ = tailcore_get_stats(handle, &st)
@@ -526,7 +555,7 @@ final class TailCoreSession: MediaTransportSession {
             onConnected?()
         }
 
-        return MediaTransportAnswerResult(sdp: answerSDP, captureLimits: limits)
+        return MediaTransportAnswerResult(sdp: answerSDP, captureLimits: limits, natInfo: hostNatInfo)
     }
 
     @MainActor

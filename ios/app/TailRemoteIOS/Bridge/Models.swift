@@ -164,11 +164,17 @@ struct DiscoveredHost: Codable, Identifiable, Equatable, Hashable {
     let connections: Int
 
     var isDirect: Bool {
-        networkPath == "direct"
+        networkPath == "direct" || networkPath.hasPrefix("direct:")
     }
 
     var pathBadge: String {
-        if networkPath == "direct" { return "Direct P2P" }
+        switch networkPath {
+        case "direct": return "Direct P2P"
+        case "direct:usb": return "USB Direct"
+        case "direct:lan": return "LAN Direct"
+        case "direct:wan": return "WAN Direct"
+        default: break
+        }
         if networkPath.hasPrefix("relay:") {
             return "Relay \(networkPath.dropFirst("relay:".count).uppercased())"
         }
@@ -387,7 +393,12 @@ struct SessionStats: Codable, Equatable {
     var pathPillText: String {
         let rttStr = rttMs > 0 ? " \(Int(rttMs.rounded()))ms" : ""
         if direct {
-            return "P2P\(rttStr)"
+            switch networkPath {
+            case "direct:usb": return "USB直连\(rttStr)"
+            case "direct:lan": return "LAN直连\(rttStr)"
+            case "direct:wan": return "WAN直连\(rttStr)"
+            default: return "P2P\(rttStr)"
+            }
         }
         if isRelay {
             return "中转 \(relayCode)\(rttStr)"

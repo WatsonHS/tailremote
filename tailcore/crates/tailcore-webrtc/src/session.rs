@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -27,7 +27,13 @@ use tailcore_proto::{
 
 use crate::sdp_helper::{
     build_str0m_zeroed_video_ext_header, extract_fmtp_param, extract_sdp_attr, filter_host_ips,
-    find_fmtp_for_pt, inspect_sdp, prepare_offer_for_video_red, restore_answer_video_red_ulpfec,
+    find_fmtp_for_pt, inspect_sdp, is_fake_ip_v4, is_link_local_v4, is_routable_physical_v4,
+    is_tailscale_ip, prepare_offer_for_video_red, restore_answer_video_red_ulpfec,
+};
+use crate::stun::{
+    bind_socket_to_ip_interface, build_binding_indication, is_binding_indication,
+    make_transaction_id, plan_punch_ports, probe_stun_socket, NatInfo, PunchHint,
+    DEFAULT_STUN_SERVERS,
 };
 use crate::waiter::WakePipe;
 
@@ -115,12 +121,14 @@ enum Command {
         hint: NetworkProfile,
     },
     SetFixedBitrate(Option<u64>),
+    StartPunch(PunchHint),
     Shutdown,
 }
 
 struct SharedState {
     commands: Mutex<VecDeque<Command>>,
     stats: Mutex<TransportStats>,
+    nat_info: Mutex<Option<NatInfo>>,
     closed: AtomicBool,
     wake: WakePipe,
 }
@@ -164,6 +172,7 @@ impl TailCoreSession {
         let shared = Arc::new(SharedState {
             commands: Mutex::new(VecDeque::with_capacity(64)),
             stats: Mutex::new(init_stats),
+            nat_info: Mutex::new(None),
             closed: AtomicBool::new(false),
             wake,
         });
@@ -275,6 +284,18 @@ impl TailCoreSession {
             .unwrap_or_default()
     }
 
+    pub fn nat_info(&self) -> Option<NatInfo> {
+        self.shared.nat_info.lock().ok().and_then(|g| *g)
+    }
+
+    pub fn start_symmetric_punch(&self, hint: PunchHint) -> Result<(), String> {
+        if self.shared.push_command(Command::StartPunch(hint)) {
+            Ok(())
+        } else {
+            Err("session closed".to_string())
+        }
+    }
+
     pub fn shutdown(&self) {
         if !self.shared.closed.swap(true, Ordering::AcqRel) {
             if let Ok(mut q) = self.shared.commands.lock() {
@@ -299,6 +320,17 @@ impl Drop for TailCoreSession {
 struct BoundSocket {
     socket: UdpSocket,
     local_addr: SocketAddr,
+    srflx_addr: Option<SocketAddr>,
+}
+
+struct PunchState {
+    target_ip: Ipv4Addr,
+    ports: Vec<u16>,
+    cursor: usize,
+    next_send_at: Instant,
+    interval: Duration,
+    source_idx: usize,
+    seq: u64,
 }
 
 struct ProtectedVideoPacket {
@@ -317,6 +349,7 @@ struct IoRunner {
     shared: Arc<SharedState>,
 
     sockets: Vec<BoundSocket>,
+    punch: Option<PunchState>,
     rtc: Option<Rtc>,
 
     bwe: BweController,
@@ -428,6 +461,7 @@ impl IoRunner {
             callbacks,
             shared,
             sockets: Vec::new(),
+            punch: None,
             rtc: None,
             bwe,
             pacer,
@@ -532,6 +566,9 @@ impl IoRunner {
             //    disconnect on idle static screen because STUN consent / RTCP RR keep arriving).
             self.check_abrupt_disconnect(now);
 
+            // 5a. Advance low-rate coordinated NAT hole-punching (if active).
+            self.tick_punch(now);
+
             // 5b. Active recovery allocation-probe scheduler: if bandwidth dropped earlier and
             //     the link is now clean & active, nudge str0m's desired_bitrate upward to emit
             //     a genuine TWCC allocation probe.
@@ -597,6 +634,9 @@ impl IoRunner {
         }
         if let Some(t) = self.pacer.next_send_at(now) {
             soonest = soonest.min(t);
+        }
+        if let Some(ref p) = self.punch {
+            soonest = soonest.min(p.next_send_at);
         }
         if soonest <= now {
             0
@@ -682,6 +722,9 @@ impl IoRunner {
                     self.notify_target_bitrate(dec.video_target_bps, 0);
                     self.publish_stats(now);
                 }
+                Command::StartPunch(hint) => {
+                    self.handle_start_punch(hint);
+                }
             }
         }
 
@@ -703,10 +746,18 @@ impl IoRunner {
         for ip in ips {
             if let Ok(sock) = UdpSocket::bind(SocketAddr::new(ip, 0)) {
                 let _ = sock.set_nonblocking(true);
+                if !self.config.tailscale_only {
+                    if let IpAddr::V4(v4) = ip {
+                        if is_routable_physical_v4(v4) || is_link_local_v4(v4) {
+                            let _ = bind_socket_to_ip_interface(&sock, v4);
+                        }
+                    }
+                }
                 if let Ok(local_addr) = sock.local_addr() {
                     self.sockets.push(BoundSocket {
                         socket: sock,
                         local_addr,
+                        srflx_addr: None,
                     });
                 }
             }
@@ -722,6 +773,7 @@ impl IoRunner {
             self.sockets.push(BoundSocket {
                 socket: sock,
                 local_addr,
+                srflx_addr: None,
             });
         }
 
@@ -856,10 +908,34 @@ impl IoRunner {
             && offer_info.video_red_pt.is_some()
             && offer_info.video_ulpfec_pt.is_some();
 
+        // Probe STUN on the primary routable physical IPv4 socket when direct candidates are
+        // allowed (skips loopback-only unit tests in 0ms and avoids Tailscale/Fake-IP sockets).
+        if !self.config.tailscale_only {
+            if let Some(bs) = self.sockets.iter_mut().find(|s| match s.local_addr.ip() {
+                IpAddr::V4(v4) => is_routable_physical_v4(v4),
+                IpAddr::V6(_) => false,
+            }) {
+                if let Some(info) =
+                    probe_stun_socket(&bs.socket, DEFAULT_STUN_SERVERS, Duration::from_millis(280))
+                {
+                    let srflx = SocketAddr::V4(SocketAddrV4::new(info.public_ip, info.base_port));
+                    bs.srflx_addr = Some(srflx);
+                    if let Ok(mut guard) = self.shared.nat_info.lock() {
+                        *guard = Some(info);
+                    }
+                }
+            }
+        }
+
         let mut rtc = self.build_rtc(offer_sdp, now);
         for bs in &self.sockets {
             if let Ok(cand) = Candidate::host(bs.local_addr, "udp") {
                 rtc.add_local_candidate(cand);
+            }
+            if let Some(srflx) = bs.srflx_addr {
+                if let Ok(cand) = Candidate::server_reflexive(srflx, bs.local_addr, "udp") {
+                    rtc.add_local_candidate(cand);
+                }
             }
         }
 
@@ -1407,6 +1483,10 @@ impl IoRunner {
         bytes: &[u8],
         next_rtc_timeout: &mut Option<Instant>,
     ) {
+        if is_binding_indication(bytes) {
+            // Minimal RFC 5389 pinhole probe from peer's puncher; ignore without feeding str0m.
+            return;
+        }
         let Some(rtc) = self.rtc.as_mut() else {
             return;
         };
@@ -1424,6 +1504,12 @@ impl IoRunner {
         };
         let input = Input::Receive(now, recv);
         if rtc.accepts(&input) {
+            if let Some(ref p) = self.punch {
+                if source.ip() == IpAddr::V4(p.target_ip) {
+                    // Direct peer datagram punched through; stop sending further probes.
+                    self.punch = None;
+                }
+            }
             self.last_inbound_udp_at = Some(now);
             if rtc.handle_input(input).is_ok() {
                 *next_rtc_timeout = self.drain_rtc_output();
@@ -1470,13 +1556,103 @@ impl IoRunner {
         timeout
     }
 
+    fn handle_start_punch(&mut self, hint: PunchHint) {
+        if self.config.tailscale_only || hint.base_port == 0 {
+            return;
+        }
+        let ip = hint.public_ip;
+        if ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_link_local()
+            || ip.is_multicast()
+            || is_fake_ip_v4(ip)
+            || is_tailscale_ip(IpAddr::V4(ip))
+        {
+            return;
+        }
+        let Some(source_idx) = self.sockets.iter().position(|s| match s.local_addr.ip() {
+            IpAddr::V4(v4) => is_routable_physical_v4(v4),
+            IpAddr::V6(_) => false,
+        }) else {
+            return;
+        };
+        let (ports, interval) = if hint.is_symmetric {
+            // Strictly bounded & low-rate (~40 pkt/s, <=36 packets total) to avoid firewall IPS.
+            (plan_punch_ports(&hint, 36), Duration::from_millis(25))
+        } else {
+            // Cone peer: send 3 spaced pinhole probes to the advertised port.
+            (
+                vec![hint.base_port, hint.base_port, hint.base_port],
+                Duration::from_millis(50),
+            )
+        };
+        if ports.is_empty() {
+            return;
+        }
+        self.punch = Some(PunchState {
+            target_ip: ip,
+            ports,
+            cursor: 0,
+            next_send_at: Instant::now(),
+            interval,
+            source_idx,
+            seq: 1,
+        });
+    }
+
+    fn tick_punch(&mut self, now: Instant) {
+        let Some(ref mut punch) = self.punch else {
+            return;
+        };
+        if now < punch.next_send_at {
+            return;
+        }
+        if punch.cursor >= punch.ports.len() || punch.source_idx >= self.sockets.len() {
+            self.punch = None;
+            return;
+        }
+        let port = punch.ports[punch.cursor];
+        let tid = make_transaction_id(punch.seq.wrapping_add((port as u64) << 24));
+        let pkt = build_binding_indication(tid);
+        let dst = SocketAddr::V4(SocketAddrV4::new(punch.target_ip, port));
+        let _ = self.sockets[punch.source_idx].socket.send_to(&pkt, dst);
+        punch.cursor += 1;
+        punch.seq = punch.seq.wrapping_add(1);
+        punch.next_send_at = now + punch.interval;
+        if punch.cursor >= punch.ports.len() {
+            self.punch = None;
+        }
+    }
+
     fn send_udp(&self, source: SocketAddr, destination: SocketAddr, data: &[u8]) {
-        // Match socket by exact source SocketAddr; fallback to first socket with matching IP family.
-        if let Some(bs) = self.sockets.iter().find(|s| s.local_addr == source) {
+        // Match socket by exact local_addr or its STUN-mapped server-reflexive addr.
+        if let Some(bs) = self
+            .sockets
+            .iter()
+            .find(|s| s.local_addr == source || s.srflx_addr == Some(source))
+        {
             let _ = bs.socket.send_to(data, destination);
             return;
         }
+        // Scope-aware fallback: avoid leaking direct physical packets onto Tailscale sockets
+        // (and vice versa) when str0m chooses a fallback source address.
         let want_v4 = destination.is_ipv4();
+        let dst_ts = is_tailscale_ip(destination.ip());
+        let dst_ll = match destination.ip() {
+            IpAddr::V4(v4) => is_link_local_v4(v4),
+            IpAddr::V6(_) => false,
+        };
+        if let Some(bs) = self.sockets.iter().find(|s| {
+            s.local_addr.is_ipv4() == want_v4
+                && is_tailscale_ip(s.local_addr.ip()) == dst_ts
+                && match s.local_addr.ip() {
+                    IpAddr::V4(v4) => is_link_local_v4(v4) == dst_ll,
+                    IpAddr::V6(_) => !dst_ll,
+                }
+        }) {
+            let _ = bs.socket.send_to(data, destination);
+            return;
+        }
         if let Some(bs) = self
             .sockets
             .iter()

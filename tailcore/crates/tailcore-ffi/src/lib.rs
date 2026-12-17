@@ -1,4 +1,5 @@
 use std::ffi::{CStr, CString};
+use std::net::Ipv4Addr;
 use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
@@ -7,7 +8,7 @@ use tailcore_proto::{
     DataChannelKind, FecMode, NetworkProfile, TransportMode, TransportStats, VideoCodec,
     VideoFrameInput,
 };
-use tailcore_webrtc::{SessionCallbacks, SessionConfig, TailCoreSession};
+use tailcore_webrtc::{PunchHint, SessionCallbacks, SessionConfig, TailCoreSession};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -568,6 +569,76 @@ pub extern "C" fn tailcore_get_stats(
         let out_ref = unsafe { &mut *out };
         fill_stats(&stats, out_ref);
         0
+    }))
+    .unwrap_or(-1)
+}
+
+#[repr(C)]
+pub struct TailcoreNatInfo {
+    pub public_ip: [c_char; 46],
+    pub base_port: u16,
+    pub stride: i32,
+    pub is_symmetric: c_int,
+    pub valid: c_int,
+}
+
+#[no_mangle]
+pub extern "C" fn tailcore_get_nat_info(
+    s: *mut TailcoreSessionHandle,
+    out: *mut TailcoreNatInfo,
+) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || out.is_null() {
+            return -1;
+        }
+        let handle = unsafe { &*s };
+        let out_ref = unsafe { &mut *out };
+        out_ref.public_ip.fill(0);
+        out_ref.base_port = 0;
+        out_ref.stride = 0;
+        out_ref.is_symmetric = 0;
+        out_ref.valid = 0;
+        if let Some(info) = handle.inner.nat_info() {
+            let ip_str = info.public_ip.to_string();
+            copy_cstr_into(&ip_str, &mut out_ref.public_ip);
+            out_ref.base_port = info.base_port;
+            out_ref.stride = info.stride;
+            out_ref.is_symmetric = if info.is_symmetric { 1 } else { 0 };
+            out_ref.valid = 1;
+        }
+        0
+    }))
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn tailcore_start_symmetric_punch(
+    s: *mut TailcoreSessionHandle,
+    public_ip: *const c_char,
+    base_port: u16,
+    stride: i32,
+    is_symmetric: c_int,
+) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() || public_ip.is_null() || base_port == 0 {
+            return -1;
+        }
+        let Ok(ip_str) = (unsafe { CStr::from_ptr(public_ip) }).to_str() else {
+            return -1;
+        };
+        let Ok(v4) = ip_str.trim().parse::<Ipv4Addr>() else {
+            return -1;
+        };
+        let handle = unsafe { &*s };
+        match handle.inner.start_symmetric_punch(PunchHint {
+            public_ip: v4,
+            base_port,
+            stride,
+            is_symmetric: is_symmetric != 0,
+        }) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
     }))
     .unwrap_or(-1)
 }

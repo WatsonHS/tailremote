@@ -271,6 +271,10 @@ final class HostController {
                         }
                     let trace = try JSONObject.optBool(o, "trace") == true
                     let switchDirection = (try JSONObject.optBool(o, "switchDirection") == true) && !req.direct
+                    let directCandidates = (try JSONObject.optBool(o, "directCandidates") == true)
+                    let peerPunchHint: DirectNatInfo? = (o["punchHint"] as? [String: Any]).flatMap {
+                        DirectNatInfo(dictionary: $0)
+                    }
                     let hostIPs: [String]
                     let viewer: TSAccess.Node?
                     if req.direct {
@@ -289,7 +293,13 @@ final class HostController {
                         } else {
                             link = try await TSAccess.link(from: req.clientIP)
                         }
-                        hostIPs = link.hostIPs
+                        var merged = link.hostIPs
+                        if directCandidates {
+                            for ip in DirectNetwork.directCandidateIPv4s() where !merged.contains(ip) {
+                                merged.append(ip)
+                            }
+                        }
+                        hostIPs = merged
                         viewer = link.viewer
                     }
                     let result = try await media.answer(
@@ -298,9 +308,15 @@ final class HostController {
                         codec: codec, preferredCodec: preferredCodec, hevcLevel: hevcLevel,
                         maxCaptureSize: maxCaptureSize, audio: audio,
                         hostIPs: hostIPs, viewer: viewer, direct: req.direct,
+                        allowDirectCandidates: directCandidates,
+                        peerPunchHint: directCandidates ? peerPunchHint : nil,
                         switchDirection: switchDirection, trace: trace
                     )
-                    response = ["sessionID": result.sessionID, "sdp": result.sdp]
+                    var offerResp: [String: Any] = ["sessionID": result.sessionID, "sdp": result.sdp]
+                    if directCandidates, let natInfo = result.natInfo {
+                        offerResp["natInfo"] = natInfo.dictionary
+                    }
+                    response = offerResp
                 } catch {
                     media.lastSessionError = error.localizedDescription
                     throw error

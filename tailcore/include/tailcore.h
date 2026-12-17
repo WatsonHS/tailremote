@@ -173,6 +173,27 @@ int tailcore_get_stats(
     tailcore_stats_t *out
 );
 
+typedef struct {
+    char     public_ip[46];
+    uint16_t base_port;
+    int32_t  stride;
+    int      is_symmetric;
+    int      valid;
+} tailcore_nat_info_t;
+
+int tailcore_get_nat_info(
+    tailcore_session_t *s,
+    tailcore_nat_info_t *out
+);
+
+int tailcore_start_symmetric_punch(
+    tailcore_session_t *s,
+    const char *public_ip,
+    uint16_t base_port,
+    int32_t stride,
+    int is_symmetric
+);
+
 #ifdef __cplusplus
 }
 #endif

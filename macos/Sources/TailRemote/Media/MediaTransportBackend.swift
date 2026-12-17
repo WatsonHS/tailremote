@@ -16,6 +16,8 @@ struct MediaTransportOfferOptions {
     let audio: Bool
     let hostIPs: [String]
     let direct: Bool
+    let allowDirectCandidates: Bool
+    let peerPunchHint: DirectNatInfo?
     let traceEventLogPath: String?
     let fixedBenchmarkBitrateBps: Int?
 
@@ -29,6 +31,8 @@ struct MediaTransportOfferOptions {
         audio: Bool = false,
         hostIPs: [String],
         direct: Bool = false,
+        allowDirectCandidates: Bool = false,
+        peerPunchHint: DirectNatInfo? = nil,
         traceEventLogPath: String? = nil,
         fixedBenchmarkBitrateBps: Int? = nil
     ) {
@@ -41,6 +45,8 @@ struct MediaTransportOfferOptions {
         self.audio = audio
         self.hostIPs = hostIPs
         self.direct = direct
+        self.allowDirectCandidates = allowDirectCandidates
+        self.peerPunchHint = peerPunchHint
         self.traceEventLogPath = traceEventLogPath
         self.fixedBenchmarkBitrateBps = fixedBenchmarkBitrateBps
     }
@@ -49,6 +55,13 @@ struct MediaTransportOfferOptions {
 struct MediaTransportAnswerResult {
     let sdp: String
     let captureLimits: CaptureLimits
+    let natInfo: DirectNatInfo?
+
+    init(sdp: String, captureLimits: CaptureLimits, natInfo: DirectNatInfo? = nil) {
+        self.sdp = sdp
+        self.captureLimits = captureLimits
+        self.natInfo = natInfo
+    }
 }
 
 struct MediaTransportSessionSnapshot {

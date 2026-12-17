@@ -607,6 +607,23 @@ final class WebRTCSessionManager: NSObject, RTCPeerConnectionDelegate, RTCDataCh
             onMediaStalled?(true)
         }
 
+        var iceRttMs: Double = 0
+        for stat in report.statistics.values where stat.type == "candidate-pair" {
+            if (stat.values["state"] as? String) == "succeeded",
+               (stat.values["nominated"] as? Bool) == true {
+                let rttSec = Self.doubleValue(stat.values["currentRoundTripTime"])
+                if rttSec > 0 {
+                    iceRttMs = rttSec * 1000.0
+                    break
+                }
+            }
+        }
+
+        let netPath = relayStats?.networkPath ?? ""
+        let displayRttMs: Double = (netPath.hasPrefix("direct:") && iceRttMs > 0)
+            ? iceRttMs
+            : (relayStats?.rttMs ?? iceRttMs)
+
         let stats = SessionStats(
             codec: codecLabel,
             fps: fps,
@@ -616,9 +633,9 @@ final class WebRTCSessionManager: NSObject, RTCPeerConnectionDelegate, RTCDataCh
             rtxRecovered: rtxRecovered,
             keyframesReceived: keyFramesDecoded,
             direct: relayStats?.direct ?? false,
-            networkPath: relayStats?.networkPath ?? "",
+            networkPath: netPath,
             endpoint: relayStats?.endpoint,
-            rttMs: relayStats?.rttMs ?? 0,
+            rttMs: displayRttMs,
             iceState: Self.iceStateString(peer.iceConnectionState),
             connState: Self.connStateString(peer.connectionState),
             nackCount: nackCount,

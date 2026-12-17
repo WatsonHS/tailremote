@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -79,6 +81,7 @@ type RelaySession struct {
 
 	mu                  sync.Mutex
 	relay               *UDPRelay
+	directLegs          []*DirectRelayLeg
 	cancel              context.CancelFunc
 	hostBaseURL         string
 	sessionID           string
@@ -163,12 +166,37 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 	startedAtRelayRes := false
 	throttledForRelay := false
 
-	// Probe live Tailscale path BEFORE posting /api/offer so Auto resolution and bitrate
-	// always reflect real-time Direct P2P (LAN vs Wi-Fi WAN vs 5G Cellular) vs DERP Relay status.
+	// Probe live Tailscale path and prepare physical direct UDP legs (USB/LAN/WAN + STUN)
+	// in parallel so STUN discovery adds zero extra startup latency.
 	onCellular := s.node != nil && s.node.IsOnCellular()
+	preferredIf := ""
+	if s.node != nil {
+		preferredIf = s.node.ActivePhysicalInterface()
+	}
+	var usbLeg, lanLeg, wanLeg *DirectRelayLeg
+	var prepWG sync.WaitGroup
+	prepWG.Add(1)
+	go func() {
+		defer prepWG.Done()
+		usbLeg, lanLeg, wanLeg = prepareDirectLegs(preferredIf, s.logf)
+	}()
+
 	liveProbeCtx, liveProbeCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	initialPath, probeErr := s.node.ProbePeerPath(liveProbeCtx, baseURL)
 	liveProbeCancel()
+	prepWG.Wait()
+
+	closeUnusedLegs := func() {
+		if usbLeg != nil {
+			usbLeg.Close()
+		}
+		if lanLeg != nil {
+			lanLeg.Close()
+		}
+		if wanLeg != nil {
+			wanLeg.Close()
+		}
+	}
 	if probeErr == nil && initialPath != nil {
 		isRelay := !initialPath.Direct && strings.HasPrefix(initialPath.NetworkPath, "relay:")
 		if reqCfg.AutoResolution {
@@ -232,6 +260,7 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 		hs, err := fetchHostStatusWithClient(stCtx, httpClient, baseURL)
 		cancel()
 		if err != nil {
+			closeUnusedLegs()
 			return nil, err
 		}
 		for _, d := range hs.Displays {
@@ -244,6 +273,7 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 			reqCfg.DisplayID = hs.Displays[0].ID
 		}
 		if reqCfg.DisplayID == "" {
+			closeUnusedLegs()
 			return nil, errors.New("remote host reported no available displays")
 		}
 	}
@@ -252,11 +282,14 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 	localLoopbackPeer, _ := ExtractLoopbackCandidate(reqCfg.OfferSDP)
 	relay, err := NewTSNetUDPRelay(srv, localLoopbackPeer)
 	if err != nil {
+		closeUnusedLegs()
 		return nil, err
 	}
 
-	rewrittenOffer, err := RewriteOfferSDP(reqCfg.OfferSDP, relay.TSNetIP(), relay.TSNetPort())
+	offerCands := buildOfferCandidates(relay.TSNetIP(), relay.TSNetPort(), []*DirectRelayLeg{usbLeg, lanLeg, wanLeg})
+	rewrittenOffer, err := RewriteOfferSDPMulti(reqCfg.OfferSDP, offerCands)
 	if err != nil {
+		closeUnusedLegs()
 		relay.Close()
 		return nil, err
 	}
@@ -266,13 +299,17 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 		codecPref = "AUTO"
 	}
 	offerBody := map[string]any{
-		"sdp":        rewrittenOffer,
-		"displayID":  reqCfg.DisplayID,
-		"fps":        reqCfg.FPS,
-		"audio":      reqCfg.Audio,
-		"showCursor": reqCfg.ShowCursor,
-		"maxWidth":   reqCfg.MaxWidth,
-		"maxHeight":  reqCfg.MaxHeight,
+		"sdp":              rewrittenOffer,
+		"displayID":        reqCfg.DisplayID,
+		"fps":              reqCfg.FPS,
+		"audio":            reqCfg.Audio,
+		"showCursor":       reqCfg.ShowCursor,
+		"maxWidth":         reqCfg.MaxWidth,
+		"maxHeight":        reqCfg.MaxHeight,
+		"directCandidates": true,
+	}
+	if wanLeg != nil && wanLeg.natHint != nil {
+		offerBody["punchHint"] = wanLeg.natHint
 	}
 	if reqCfg.MaxBitrateMbps > 0 {
 		offerBody["maxBitrateMbps"] = reqCfg.MaxBitrateMbps
@@ -298,6 +335,7 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURL+"/api/offer", bytes.NewReader(rawOffer))
 	if err != nil {
+		closeUnusedLegs()
 		relay.Close()
 		return nil, err
 	}
@@ -306,17 +344,20 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
+		closeUnusedLegs()
 		relay.Close()
 		return nil, err
 	}
 	respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	resp.Body.Close()
 	if readErr != nil {
+		closeUnusedLegs()
 		relay.Close()
 		return nil, readErr
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		closeUnusedLegs()
 		relay.Close()
 		var errPayload struct {
 			Error string `json:"error"`
@@ -335,10 +376,12 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 	}
 
 	var answer struct {
-		SessionID string `json:"sessionID"`
-		SDP       string `json:"sdp"`
+		SessionID string     `json:"sessionID"`
+		SDP       string     `json:"sdp"`
+		NatInfo   *PunchHint `json:"natInfo,omitempty"`
 	}
 	if err := json.Unmarshal(respBytes, &answer); err != nil || answer.SDP == "" {
+		closeUnusedLegs()
 		relay.Close()
 		return nil, errors.New("invalid SDP answer from TailRemote host")
 	}
@@ -346,13 +389,47 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 	candidates := ExtractRemoteCandidates(answer.SDP)
 	remoteTarget := SelectRemoteCandidate(candidates, relay.TSNetIP().Is4())
 	if remoteTarget == nil {
+		closeUnusedLegs()
 		relay.Close()
 		return nil, errors.New("host SDP answer contained no reachable UDP candidate")
 	}
 	relay.SetRemoteAddr(remoteTarget)
 
-	rewrittenAnswer, err := RewriteAnswerSDP(answer.SDP, "127.0.0.1", relay.LocalPort())
+	remoteUSB, remoteLAN, remoteWAN := ClassifyDirectRemoteCandidates(answer.SDP)
+	var activeLegs []*DirectRelayLeg
+	var activeWANLeg *DirectRelayLeg
+	var attachedDesc []string
+	attach := func(leg *DirectRelayLeg, remote *net.UDPAddr) {
+		if leg == nil {
+			return
+		}
+		if remote == nil {
+			leg.Close()
+			return
+		}
+		lp, aerr := leg.StartForwarding(remote, localLoopbackPeer)
+		if aerr != nil {
+			s.logf("[direct] failed to start %s relay leg: %v", leg.kind, aerr)
+			leg.Close()
+			return
+		}
+		activeLegs = append(activeLegs, leg)
+		if leg.kind == directLegWAN {
+			activeWANLeg = leg
+		}
+		attachedDesc = append(attachedDesc, fmt.Sprintf("%s(127.0.0.1:%d->%s)", leg.kind, lp, remote.String()))
+	}
+	attach(usbLeg, remoteUSB)
+	attach(lanLeg, remoteLAN)
+	attach(wanLeg, remoteWAN)
+	usbLeg, lanLeg, wanLeg = nil, nil, nil
+
+	answerCands := buildAnswerCandidates(relay.LocalPort(), activeLegs)
+	rewrittenAnswer, err := RewriteAnswerSDPMulti(answer.SDP, answerCands)
 	if err != nil {
+		for _, leg := range activeLegs {
+			leg.Close()
+		}
 		relay.Close()
 		return nil, err
 	}
@@ -362,6 +439,7 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 
 	s.mu.Lock()
 	s.relay = relay
+	s.directLegs = activeLegs
 	s.cancel = sessCancel
 	s.hostBaseURL = baseURL
 	s.sessionID = answer.SessionID
@@ -394,6 +472,19 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 
 	s.logf("[session] libwebrtc relay ready: 127.0.0.1:%d <-> %s:%d <-> %s (codec=%s sid=%s)",
 		relay.LocalPort(), relay.TSNetIP(), relay.TSNetPort(), remoteTarget.String(), detectedCodec, answer.SessionID)
+	if len(attachedDesc) > 0 {
+		s.logf("[session] direct ICE legs attached: %s", strings.Join(attachedDesc, ", "))
+	}
+	if activeWANLeg != nil {
+		hostHint := answer.NatInfo
+		if hostHint == nil && remoteWAN != nil {
+			hostHint = &PunchHint{
+				PublicIP: remoteWAN.IP.String(),
+				BasePort: remoteWAN.Port,
+			}
+		}
+		activeWANLeg.StartPunch(sessCtx, hostHint, s.logf)
+	}
 
 	go s.pathMonitorLoop(sessCtx, baseURL)
 
@@ -420,6 +511,7 @@ func (s *RelaySession) RenegotiateOffer(localOfferSDP string) (string, error) {
 
 	s.mu.Lock()
 	relay := s.relay
+	legs := append([]*DirectRelayLeg(nil), s.directLegs...)
 	baseURL := s.hostBaseURL
 	sid := s.sessionID
 	client := s.httpClientOverride
@@ -438,9 +530,13 @@ func (s *RelaySession) RenegotiateOffer(localOfferSDP string) (string, error) {
 
 	if newLocalPeer, err := ExtractLoopbackCandidate(localOfferSDP); err == nil && newLocalPeer != nil {
 		relay.SetLocalPeerAddr(newLocalPeer)
+		for _, leg := range legs {
+			leg.SetLocalPeerAddr(newLocalPeer)
+		}
 	}
 
-	rewrittenOffer, err := RewriteOfferSDP(localOfferSDP, relay.TSNetIP(), relay.TSNetPort())
+	offerCands := buildOfferCandidates(relay.TSNetIP(), relay.TSNetPort(), legs)
+	rewrittenOffer, err := RewriteOfferSDPMulti(localOfferSDP, offerCands)
 	if err != nil {
 		return "", err
 	}
@@ -495,8 +591,20 @@ func (s *RelaySession) RenegotiateOffer(localOfferSDP string) (string, error) {
 			relay.SetRemoteAddr(remoteTarget)
 		}
 	}
+	remoteUSB, remoteLAN, remoteWAN := ClassifyDirectRemoteCandidates(answer.SDP)
+	for _, leg := range legs {
+		switch leg.kind {
+		case directLegUSB:
+			leg.SetRemoteAddr(remoteUSB)
+		case directLegLAN:
+			leg.SetRemoteAddr(remoteLAN)
+		case directLegWAN:
+			leg.SetRemoteAddr(remoteWAN)
+		}
+	}
 
-	rewrittenAnswer, err := RewriteAnswerSDP(answer.SDP, "127.0.0.1", relay.LocalPort())
+	answerCands := buildAnswerCandidates(relay.LocalPort(), legs)
+	rewrittenAnswer, err := RewriteAnswerSDPMulti(answer.SDP, answerCands)
 	if err != nil {
 		return "", err
 	}
@@ -919,6 +1027,30 @@ func (s *RelaySession) pathMonitorLoop(ctx context.Context, baseURL string) {
 		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		info, err := s.node.ProbePeerPath(probeCtx, baseURL)
 		cancel()
+		if activeLeg := s.activeDirectLeg(4 * time.Second); activeLeg != nil {
+			ep := ""
+			if r := activeLeg.RemoteAddr(); r != nil {
+				ep = r.String()
+			}
+			estRTT := 12.0
+			switch activeLeg.kind {
+			case directLegUSB:
+				estRTT = 1.0
+			case directLegLAN:
+				estRTT = 2.0
+			case directLegWAN:
+				if s.node != nil && s.node.IsOnCellular() {
+					estRTT = 25.0
+				}
+			}
+			info = &PeerPathInfo{
+				Direct:      true,
+				NetworkPath: "direct:" + activeLeg.kind,
+				Endpoint:    ep,
+				RTTMs:       estRTT,
+			}
+			err = nil
+		}
 		if err != nil || info == nil {
 			return sawRelay
 		}
@@ -1067,6 +1199,7 @@ func (s *RelaySession) pathMonitorLoop(ctx context.Context, baseURL string) {
 func (s *RelaySession) Stats() RelayStats {
 	s.mu.Lock()
 	relay := s.relay
+	legs := append([]*DirectRelayLeg(nil), s.directLegs...)
 	sid := s.sessionID
 	s.mu.Unlock()
 
@@ -1075,7 +1208,17 @@ func (s *RelaySession) Stats() RelayStats {
 		SessionID: sid,
 	}
 	if relay != nil {
-		out.Counters = relay.Counters()
+		c := relay.Counters()
+		for _, leg := range legs {
+			lc := leg.Counters()
+			c.TXPackets += lc.TXPackets
+			c.RXPackets += lc.RXPackets
+			c.TXBytes += lc.TXBytes
+			c.RXBytes += lc.RXBytes
+			c.TXErrors += lc.TXErrors
+			c.RXErrors += lc.RXErrors
+		}
+		out.Counters = c
 	}
 
 	s.pathMu.Lock()
@@ -1108,17 +1251,118 @@ func (s *RelaySession) Stats() RelayStats {
 		}
 		out.PeakRTTMs = peak
 	}
+	if activeLeg := pickActiveDirectLeg(legs, 4*time.Second); activeLeg != nil {
+		out.Direct = true
+		out.NetworkPath = "direct:" + activeLeg.kind
+		if r := activeLeg.RemoteAddr(); r != nil {
+			out.Endpoint = r.String()
+		}
+		switch activeLeg.kind {
+		case directLegUSB:
+			out.RTTMs = 1
+		case directLegLAN:
+			if out.RTTMs <= 0 || out.RTTMs > 20 {
+				out.RTTMs = 2
+			}
+		}
+	}
 	return out
+}
+
+func (s *RelaySession) activeDirectLeg(within time.Duration) *DirectRelayLeg {
+	s.mu.Lock()
+	legs := append([]*DirectRelayLeg(nil), s.directLegs...)
+	s.mu.Unlock()
+	return pickActiveDirectLeg(legs, within)
+}
+
+func pickActiveDirectLeg(legs []*DirectRelayLeg, within time.Duration) *DirectRelayLeg {
+	for _, want := range []string{directLegUSB, directLegLAN, directLegWAN} {
+		for _, leg := range legs {
+			if leg != nil && leg.kind == want && leg.HasRecentMedia(within) {
+				return leg
+			}
+		}
+	}
+	return nil
+}
+
+func buildOfferCandidates(tsIP netip.Addr, tsPort int, legs []*DirectRelayLeg) []SDPCandidate {
+	cands := []SDPCandidate{
+		{IP: tsIP.Unmap(), Port: tsPort, Priority: prioOfferTailscale, Type: "host"},
+	}
+	for _, leg := range legs {
+		if leg == nil || leg.osPort <= 0 {
+			continue
+		}
+		switch leg.kind {
+		case directLegUSB:
+			if leg.localIP.IsValid() {
+				cands = append(cands, SDPCandidate{
+					IP: leg.localIP, Port: leg.osPort, Priority: prioOfferUSB, Type: "host",
+				})
+			}
+		case directLegLAN:
+			if leg.localIP.IsValid() {
+				cands = append(cands, SDPCandidate{
+					IP: leg.localIP, Port: leg.osPort, Priority: prioOfferLAN, Type: "host",
+				})
+			}
+		case directLegWAN:
+			if leg.natHint != nil && leg.natHint.BasePort > 0 {
+				if pubIP, err := netip.ParseAddr(leg.natHint.PublicIP); err == nil {
+					cands = append(cands, SDPCandidate{
+						IP: pubIP.Unmap(), Port: leg.natHint.BasePort, Priority: prioOfferWAN,
+						Type: "srflx", RelIP: leg.localIP, RelPort: leg.osPort,
+					})
+				}
+			}
+		}
+	}
+	return cands
+}
+
+func buildAnswerCandidates(tsLocalPort int, legs []*DirectRelayLeg) []SDPCandidate {
+	lo := netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	cands := make([]SDPCandidate, 0, len(legs)+1)
+	if len(legs) == 0 {
+		return []SDPCandidate{{IP: lo, Port: tsLocalPort, Priority: 2122260223, Type: "host"}}
+	}
+	for _, leg := range legs {
+		if leg == nil {
+			continue
+		}
+		lp := leg.LocalPort()
+		if lp <= 0 {
+			continue
+		}
+		var prio uint32
+		switch leg.kind {
+		case directLegUSB:
+			prio = prioAnswerUSB
+		case directLegLAN:
+			prio = prioAnswerLAN
+		case directLegWAN:
+			prio = prioAnswerWAN
+		default:
+			prio = prioAnswerWAN
+		}
+		cands = append(cands, SDPCandidate{IP: lo, Port: lp, Priority: prio, Type: "host"})
+	}
+	cands = append(cands, SDPCandidate{IP: lo, Port: tsLocalPort, Priority: prioAnswerTailscale, Type: "host"})
+	return cands
 }
 
 func (s *RelaySession) Close() {
 	s.mu.Lock()
 	cancel := s.cancel
 	relay := s.relay
+	legs := s.directLegs
 	baseURL := s.hostBaseURL
 	sid := s.sessionID
 	s.cancel = nil
 	s.relay = nil
+	s.directLegs = nil
 	s.hostBaseURL = ""
 	s.sessionID = ""
 	s.throttledForRelay = false
@@ -1143,6 +1387,9 @@ func (s *RelaySession) Close() {
 
 	if cancel != nil {
 		cancel()
+	}
+	for _, leg := range legs {
+		leg.Close()
 	}
 	if relay != nil {
 		relay.Close()

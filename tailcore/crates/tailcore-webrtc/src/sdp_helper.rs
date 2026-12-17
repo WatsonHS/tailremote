@@ -430,6 +430,30 @@ fn is_tailscale_v6(v6: Ipv6Addr) -> bool {
     seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
 }
 
+/// Returns true if `v4` is in RFC 2544 benchmark space (`198.18.0.0/15`), commonly used by
+/// macOS/iOS proxy VPN Fake-IP TUN interfaces (e.g. Clash/Surge).
+pub fn is_fake_ip_v4(v4: Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
+}
+
+/// Returns true if `v4` is an RFC 3927 link-local address (`169.254.0.0/16`, e.g. USB-C Ethernet).
+pub fn is_link_local_v4(v4: Ipv4Addr) -> bool {
+    v4.is_link_local()
+}
+
+/// Returns true if `v4` is a routable physical-interface IPv4 eligible for STUN probing
+/// (RFC 1918 LAN or public IPv4; excludes loopback, link-local, Tailscale CGNAT, and Fake-IP).
+pub fn is_routable_physical_v4(v4: Ipv4Addr) -> bool {
+    !v4.is_loopback()
+        && !v4.is_unspecified()
+        && !v4.is_link_local()
+        && !v4.is_multicast()
+        && !v4.is_broadcast()
+        && !is_tailscale_v4(v4)
+        && !is_fake_ip_v4(v4)
+}
+
 /// Filter candidate host IPs according to `tailscale_only` policy while deduplicating.
 pub fn filter_host_ips(raw_ips: &[String], tailscale_only: bool) -> Vec<IpAddr> {
     let mut parsed = Vec::new();
@@ -438,6 +462,11 @@ pub fn filter_host_ips(raw_ips: &[String], tailscale_only: bool) -> Vec<IpAddr> 
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
             if ip.is_unspecified() {
                 continue;
+            }
+            if let IpAddr::V4(v4) = ip {
+                if is_fake_ip_v4(v4) {
+                    continue;
+                }
             }
             if tailscale_only && !is_tailscale_ip(ip) {
                 continue;
@@ -506,6 +535,24 @@ a=rtpmap:111 opus/48000/2\r\n";
 
         let all = filter_host_ips(&ips, false);
         assert_eq!(all.len(), 4);
+
+        // USB link-local and LAN stay when tailscale_only=false; proxy Fake-IP is always dropped.
+        let mixed = vec![
+            "169.254.92.243".to_string(),
+            "172.22.0.250".to_string(),
+            "198.18.0.1".to_string(),
+            "198.19.255.10".to_string(),
+            "100.70.38.113".to_string(),
+        ];
+        let direct = filter_host_ips(&mixed, false);
+        assert_eq!(direct.len(), 3);
+        assert!(direct.contains(&"169.254.92.243".parse::<IpAddr>().unwrap()));
+        assert!(direct.contains(&"172.22.0.250".parse::<IpAddr>().unwrap()));
+        assert!(!direct.contains(&"198.18.0.1".parse::<IpAddr>().unwrap()));
+        assert!(is_routable_physical_v4("172.22.0.250".parse().unwrap()));
+        assert!(!is_routable_physical_v4("169.254.92.243".parse().unwrap()));
+        assert!(!is_routable_physical_v4("127.0.0.1".parse().unwrap()));
+        assert!(!is_routable_physical_v4("100.70.38.113".parse().unwrap()));
     }
 
     #[test]

@@ -46,6 +46,41 @@ struct DirectNetworkConfig: Equatable, Sendable {
     }
 }
 
+struct DirectNatInfo: Equatable, Sendable {
+    let publicIP: String
+    let basePort: Int
+    let stride: Int
+    let isSymmetric: Bool
+
+    var dictionary: [String: Any] {
+        [
+            "publicIP": publicIP,
+            "basePort": basePort,
+            "stride": stride,
+            "isSymmetric": isSymmetric,
+        ]
+    }
+
+    init(publicIP: String, basePort: Int, stride: Int, isSymmetric: Bool) {
+        self.publicIP = publicIP
+        self.basePort = basePort
+        self.stride = stride
+        self.isSymmetric = isSymmetric
+    }
+
+    init?(dictionary dict: [String: Any]) {
+        guard let ip = dict["publicIP"] as? String else { return nil }
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let basePort = JSONObject.int(dict, "basePort"), (1...65535).contains(basePort) else {
+            return nil
+        }
+        let stride = JSONObject.int(dict, "stride") ?? 0
+        let isSymmetric = JSONObject.bool(dict, "isSymmetric") ?? false
+        self.init(publicIP: trimmed, basePort: basePort, stride: stride, isSymmetric: isSymmetric)
+    }
+}
+
 struct DirectNetworkInterface: Equatable, Sendable {
     let name: String
     let address: String
@@ -123,6 +158,56 @@ enum DirectNetwork {
 
     static func baseURL(ip: String, port: UInt16) -> String {
         "http://\(ip):\(port)"
+    }
+
+    static func directCandidateIPv4s() -> [String] {
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return [] }
+        defer { freeifaddrs(first) }
+
+        var usb: [String] = []
+        var physical: [String] = []
+        var seen: Set<String> = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
+                  (flags & IFF_LOOPBACK) == 0,
+                  let addr = current.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+
+            let name = String(cString: current.pointee.ifa_name)
+            // Only bind real Ethernet/Wi-Fi/USB-C NCM interfaces (en*); skip utun, awdl, llw,
+            // anpi, ap, bridge, and loopback interfaces.
+            guard name.hasPrefix("en") else { continue }
+
+            var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len),
+                              &hostBuffer, socklen_t(hostBuffer.count),
+                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let ip = String(cString: hostBuffer)
+            guard !ip.isEmpty,
+                  !ip.hasPrefix("0."),
+                  !ip.hasPrefix("127."),
+                  !ip.hasPrefix("198.18."),
+                  !ip.hasPrefix("198.19."),
+                  !isTailscaleCGNAT(ip),
+                  seen.insert(ip).inserted else { continue }
+
+            if ip.hasPrefix("169.254.") {
+                usb.append(ip)
+            } else {
+                physical.append(ip)
+            }
+        }
+        return Array((usb + physical).prefix(4))
+    }
+
+    private static func isTailscaleCGNAT(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        return parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
     }
 
     static func isExcludedIPv4(_ ip: String) -> Bool {

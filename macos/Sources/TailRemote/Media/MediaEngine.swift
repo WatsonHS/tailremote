@@ -182,7 +182,7 @@ final class MediaEngine {
     }
 
     func answer(sdp: String, displayID: CGDirectDisplayID, fps: Int, maxBitrateMbps: Int? = nil, showCursor: Bool = false, codec: String?,
-                preferredCodec: String? = nil, hevcLevel: Int? = nil, maxCaptureSize: (width: Int, height: Int)? = nil, audio: Bool, hostIPs: [String], viewer: TSAccess.Node?, direct: Bool = false, switchDirection: Bool, trace: Bool = false) async throws -> (sessionID: String, sdp: String) {
+                preferredCodec: String? = nil, hevcLevel: Int? = nil, maxCaptureSize: (width: Int, height: Int)? = nil, audio: Bool, hostIPs: [String], viewer: TSAccess.Node?, direct: Bool = false, allowDirectCandidates: Bool = false, peerPunchHint: DirectNatInfo? = nil, switchDirection: Bool, trace: Bool = false) async throws -> (sessionID: String, sdp: String, natInfo: DirectNatInfo?) {
         let id = UUID().uuidString
         let transport = try backend.makeSession()
         let capture = MediaCapture(transport: transport)
@@ -234,6 +234,8 @@ final class MediaEngine {
                 audio: audio,
                 hostIPs: hostIPs,
                 direct: direct,
+                allowDirectCandidates: allowDirectCandidates,
+                peerPunchHint: peerPunchHint,
                 traceEventLogPath: eventLogPath,
                 fixedBenchmarkBitrateBps: fixedRateBps
             )
@@ -241,7 +243,7 @@ final class MediaEngine {
                 session.startPreparing(displayID: displayID, fps: fps, limits: limits, maxSize: maxCaptureSize, showCursor: showCursor)
             }
             guard sessions[id] != nil else { throw MediaError("Session closed.") }
-            return (id, result.sdp)
+            return (id, result.sdp, result.natInfo)
         } catch {
             close(sessionID: id)
             throw error

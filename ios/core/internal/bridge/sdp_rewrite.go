@@ -12,6 +12,8 @@ import (
 var (
 	tailscaleCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 	tailscaleULAPrefix   = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	fakeIPv4Prefix       = netip.MustParsePrefix("198.18.0.0/15")
+	linkLocalV4Prefix    = netip.MustParsePrefix("169.254.0.0/16")
 )
 
 func isTailscaleAddr(ip netip.Addr) bool {
@@ -20,6 +22,26 @@ func isTailscaleAddr(ip netip.Addr) bool {
 		return tailscaleCGNATPrefix.Contains(ip)
 	}
 	return tailscaleULAPrefix.Contains(ip)
+}
+
+func isFakeIPv4(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.Is4() && fakeIPv4Prefix.Contains(ip)
+}
+
+func isLinkLocalV4(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.Is4() && linkLocalV4Prefix.Contains(ip)
+}
+
+// SDPCandidate describes a single UDP ICE candidate to inject during SDP rewriting.
+type SDPCandidate struct {
+	IP       netip.Addr
+	Port     int
+	Priority uint32
+	Type     string     // "host" (default) or "srflx"
+	RelIP    netip.Addr // required by RFC 5245 for "srflx" (falls back to 0.0.0.0)
+	RelPort  int
 }
 
 // parsedCandidate represents a parsed SDP a=candidate line (RFC 5245 / 8839).
@@ -190,6 +212,37 @@ func SelectRemoteCandidate(candidates []*net.UDPAddr, preferV4 bool) *net.UDPAdd
 	return candidates[0]
 }
 
+// ClassifyDirectRemoteCandidates extracts the first reachable non-Tailscale IPv4 UDP
+// candidate of each physical transport tier (USB 169.254.x.x, private LAN, public WAN).
+func ClassifyDirectRemoteCandidates(answerSDP string) (usb, lan, wan *net.UDPAddr) {
+	var wanIsSrflx bool
+	for _, line := range splitSDPLines(answerSDP) {
+		cand, ok := parseCandidateLine(line)
+		if !ok || !cand.ip.Is4() || cand.ip.IsLoopback() || cand.ip.IsUnspecified() ||
+			cand.ip.IsMulticast() || isTailscaleAddr(cand.ip) || isFakeIPv4(cand.ip) {
+			continue
+		}
+		addr := &net.UDPAddr{IP: net.IP(cand.ip.AsSlice()), Port: cand.port}
+		switch {
+		case isLinkLocalV4(cand.ip):
+			if usb == nil {
+				usb = addr
+			}
+		case cand.ip.IsPrivate():
+			if lan == nil {
+				lan = addr
+			}
+		default:
+			isSrflx := cand.candType == "srflx"
+			if wan == nil || (isSrflx && !wanIsSrflx) {
+				wan = addr
+				wanIsSrflx = isSrflx
+			}
+		}
+	}
+	return usb, lan, wan
+}
+
 // RewriteOfferSDP replaces all local ICE candidates in libwebrtc's Offer SDP with a single
 // host candidate pointing to the in-process tsnet UDP relay socket (<tsIP>:<tsPort>), while
 // preserving all DTLS fingerprints, ICE credentials, codecs, FEC/RTX attributes, and SCTP config.
@@ -198,7 +251,15 @@ func RewriteOfferSDP(offerSDP string, tsIP netip.Addr, tsPort int) (string, erro
 	if !tsIP.IsValid() || tsPort <= 0 || tsPort > 65535 {
 		return "", errors.New("sdp_rewrite: invalid tsnet IP or port")
 	}
-	return rewriteSDPCandidates(offerSDP, tsIP, tsPort, false)
+	return rewriteSDPCandidatesMulti(offerSDP, []SDPCandidate{
+		{IP: tsIP, Port: tsPort, Priority: 2122260223, Type: "host"},
+	}, false)
+}
+
+// RewriteOfferSDPMulti replaces all local ICE candidates in an Offer SDP with one or more
+// candidates (e.g. Tailscale + USB + LAN + srflx WAN). The first candidate sets the c= line.
+func RewriteOfferSDPMulti(offerSDP string, cands []SDPCandidate) (string, error) {
+	return rewriteSDPCandidatesMulti(offerSDP, cands, false)
 }
 
 // RewriteAnswerSDP replaces all remote Tailscale ICE candidates in the host's Answer SDP with
@@ -212,20 +273,74 @@ func RewriteAnswerSDP(answerSDP string, localIP string, localPort int) (string, 
 	if localPort <= 0 || localPort > 65535 {
 		return "", errors.New("sdp_rewrite: invalid local port")
 	}
-	return rewriteSDPCandidates(answerSDP, parsed.Unmap(), localPort, true)
+	return rewriteSDPCandidatesMulti(answerSDP, []SDPCandidate{
+		{IP: parsed.Unmap(), Port: localPort, Priority: 2122260223, Type: "host"},
+	}, true)
 }
 
-func rewriteSDPCandidates(rawSDP string, targetIP netip.Addr, targetPort int, rewriteMPorts bool) (string, error) {
+// RewriteAnswerSDPMulti replaces all remote ICE candidates in an Answer SDP with multiple
+// loopback relay candidates (distinct foundations and descending priorities) so libwebrtc
+// probes every physical path and the Tailscale fallback concurrently via standard ICE.
+func RewriteAnswerSDPMulti(answerSDP string, cands []SDPCandidate) (string, error) {
+	return rewriteSDPCandidatesMulti(answerSDP, cands, true)
+}
+
+func formatCandidateLine(foundation int, c SDPCandidate) string {
+	typ := strings.ToLower(strings.TrimSpace(c.Type))
+	if typ == "" {
+		typ = "host"
+	}
+	prio := c.Priority
+	if prio == 0 {
+		prio = 2122260223
+	}
+	if typ == "srflx" {
+		relIP := "0.0.0.0"
+		relPort := 0
+		if c.RelIP.IsValid() {
+			relIP = c.RelIP.Unmap().String()
+			if c.RelPort > 0 && c.RelPort <= 65535 {
+				relPort = c.RelPort
+			}
+		} else if c.IP.Is6() {
+			relIP = "::"
+		}
+		return fmt.Sprintf("a=candidate:%d 1 udp %d %s %d typ srflx raddr %s rport %d",
+			foundation, prio, c.IP.String(), c.Port, relIP, relPort)
+	}
+	return fmt.Sprintf("a=candidate:%d 1 udp %d %s %d typ %s",
+		foundation, prio, c.IP.String(), c.Port, typ)
+}
+
+func rewriteSDPCandidatesMulti(rawSDP string, rawCands []SDPCandidate, rewriteMPorts bool) (string, error) {
 	lines := splitSDPLines(rawSDP)
 	if len(lines) == 0 {
 		return "", errors.New("sdp_rewrite: empty SDP")
 	}
+	cands := make([]SDPCandidate, 0, len(rawCands))
+	for _, c := range rawCands {
+		ip := c.IP.Unmap()
+		if !ip.IsValid() || c.Port <= 0 || c.Port > 65535 {
+			continue
+		}
+		c.IP = ip
+		cands = append(cands, c)
+	}
+	if len(cands) == 0 {
+		return "", errors.New("sdp_rewrite: no valid candidates provided")
+	}
 
+	primary := cands[0]
+	targetIP := primary.IP
+	targetPort := primary.Port
 	addrFamily := "IP4"
 	if targetIP.Is6() {
 		addrFamily = "IP6"
 	}
-	candLine := fmt.Sprintf("a=candidate:1 1 udp 2122260223 %s %d typ host", targetIP.String(), targetPort)
+	candLines := make([]string, 0, len(cands))
+	for i, c := range cands {
+		candLines = append(candLines, formatCandidateLine(i+1, c))
+	}
 	connLine := fmt.Sprintf("c=IN %s %s", addrFamily, targetIP.String())
 
 	// Split into session header + per-m-section slices so we inject candidates cleanly
@@ -294,7 +409,7 @@ func rewriteSDPCandidates(rawSDP string, targetIP netip.Addr, targetPort int, re
 	for _, sec := range sections {
 		out = append(out, sec.lines...)
 		if sec.isMedia && sec.active {
-			out = append(out, candLine)
+			out = append(out, candLines...)
 			out = append(out, "a=end-of-candidates")
 			injectedAny = true
 		}
