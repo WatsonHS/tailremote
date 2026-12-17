@@ -916,6 +916,80 @@ extension MediaTransportTests {
         XCTAssertGreaterThanOrEqual(pureDeltaDecoded, 60, "Expected continuous ~30fps decoding across 6 dropped media packets with 0 RTX, got \(pureDeltaDecoded)")
     }
 
+    // MARK: - Test 15: Real H.265/HEVC + RED/ULPFEC under High-RTT Relay (320ms RTT, 2 Mbps)
+
+    @MainActor
+    func test15_RealLibwebrtcH265RedUlpfecUnderRelay() async throws {
+        try XCTSkipIf(Self.backend?.kind != .tailcore, "H.265 RED+ULPFEC test is TailCore-specific")
+
+        // Reproduce the exact real-device relay:lax profile (320ms RTT, 20ms jitter, 2 Mbps cap, H.265).
+        let relayProfile = UDPImpairmentProxy.Profile(
+            oneWayDelayMs: 160,
+            jitterMs: 20,
+            lossRate: 0.02,
+            forwardBandwidthMbps: 2.5,
+            maxQueueDelayMs: 220,
+            lossMediaOnly: true
+        )
+        let harness = try await makeConnectedHarness(
+            codec: "H265",
+            audio: false,
+            fps: 30,
+            maxBitrateMbps: 2,
+            profile: relayProfile,
+            seed: 0xBEEF_0015
+        )
+        let feed = startVideoFeed(
+            session: harness.session,
+            width: 1110,
+            height: 720,
+            fps: 30,
+            highEntropy: true
+        )
+        defer {
+            feed.cancel()
+            harness.close()
+        }
+
+        let gotInitial = await harness.receiver.waitForDecodedFrames(atLeast: 10, timeoutSeconds: 5.0)
+        try? await Task.sleep(for: .milliseconds(3500))
+
+        let outbound = await harness.session.stats(includeExtended: true)
+        let inbound = await harness.receiver.readInboundStats()
+        let decoded = harness.receiver.videoCollector.snapshot().count
+        let encoded = (outbound["framesEncoded"] as? NSNumber)?.intValue ?? 0
+        let fecSent = (outbound["fecPacketsSent"] as? NSNumber)?.intValue ?? 0
+        let fecPct = (outbound["fecOverheadPct"] as? NSNumber)?.intValue ?? 0
+        let txPli = (outbound["pliCount"] as? NSNumber)?.intValue ?? 0
+        let txKf = (outbound["keyFramesEncoded"] as? NSNumber)?.intValue ?? 0
+        let pacerDrop = (outbound["framesDroppedPacer"] as? NSNumber)?.intValue ?? 0
+        let rxKf = inbound.videoKeyFramesDecoded
+
+        feed.cancel()
+        await feed.value
+        harness.close()
+
+        let line = String(
+            format: "[15] H.265 Relay 320ms   | init=%@ | enc=%d dec=%d (txKf=%d rxKf=%d) | pacerDrop=%d | fecTx=%d (%d%%) | pli=%d rxLost=%d | hasRed=%@",
+            gotInitial ? "Y" : "N",
+            encoded,
+            decoded,
+            txKf,
+            rxKf,
+            pacerDrop,
+            fecSent,
+            fecPct,
+            txPli,
+            inbound.videoPacketsLost,
+            harness.initialAnswerSDP.lowercased().contains("red/90000") ? "Y" : "N"
+        )
+        recordScore(line)
+        print(line)
+
+        XCTAssertTrue(gotInitial, "Expected H.265 to decode initial frames under 320ms relay: \(line)")
+        XCTAssertGreaterThan(decoded, rxKf + 20, "Expected H.265 P-frames (not only keyframes!) to decode under 320ms relay: \(line)")
+    }
+
     private static func stripVideoRTXFromSDP(_ sdp: String) -> String {
         let lines = sdp.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         var inVideo = false

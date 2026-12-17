@@ -244,6 +244,7 @@ func (n *Node) Start(cfg NodeConfig) error {
 				strings.Contains(low, "magicsock: endpoints changed") ||
 				strings.Contains(low, "magicsock: closing connection to derp") ||
 				strings.Contains(low, "magicsock: disco:") ||
+				strings.Contains(low, "netcheck:") ||
 				strings.Contains(low, "defaultroute_darwin:") {
 				n.logf("[tsnet] %s", msg)
 			}

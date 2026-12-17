@@ -808,7 +808,13 @@ impl IoRunner {
 
         // Register a trailing H266 alias slot when the remote peer offers video RED+ULPFEC so
         // str0m negotiates the peer's RED PT (and optional RED-RTX PT) on the primary video SSRC.
-        if self.config.fec_mode != FecMode::Off
+        // Note: Upstream Google libwebrtc's RtpVideoStreamReceiver2::ParseAndHandleEncapsulatingHeader
+        // passes GetCodecFromPayloadType(red_payload_type_) (not H.265) to NotifyReceiverOfEmptyPacket,
+        // skipping H26xPacketBuffer::InsertPadding(seq) and permanently stalling all subsequent H.265
+        // P-frames (dec == keyframes even at 0% loss). Skip in-band RED+ULPFEC when selecting H.265;
+        // H.265 relies on separate-SSRC RTX/NACK until separate-SSRC FlexFEC-03 is wired.
+        if !enable_h265_first
+            && self.config.fec_mode != FecMode::Off
             && self.config.fec_max_overhead_pct > 0
             && offer_summary.video_red_pt.is_some()
             && offer_summary.video_ulpfec_pt.is_some()
@@ -838,7 +844,14 @@ impl IoRunner {
         self.bind_sockets()?;
 
         let offer_info = inspect_sdp(offer_sdp);
-        let enable_red_ulpfec = self.config.fec_mode != FecMode::Off
+        let offer_has_h265 = offer_info.video_codec_order.contains(&VideoCodec::H265);
+        let selecting_h265 = match self.config.codec_pref {
+            VideoCodec::H265 => offer_has_h265,
+            VideoCodec::H264 => false,
+            VideoCodec::Auto => offer_info.video_codec_order.first().copied() == Some(VideoCodec::H265),
+        };
+        let enable_red_ulpfec = !selecting_h265
+            && self.config.fec_mode != FecMode::Off
             && self.config.fec_max_overhead_pct > 0
             && offer_info.video_red_pt.is_some()
             && offer_info.video_ulpfec_pt.is_some();
@@ -1126,7 +1139,8 @@ impl IoRunner {
     }
 
     fn fec_wire_ready(&self) -> bool {
-        self.video_red_pt.is_some()
+        self.video_codec != VideoCodec::H265
+            && self.video_red_pt.is_some()
             && self.video_ulpfec_pt.is_some()
             && (self.video_has_rtx || self.remote_acked_video_ssrc)
     }
