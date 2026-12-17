@@ -29,6 +29,7 @@ use crate::sdp_helper::{
     build_str0m_zeroed_video_ext_header, extract_fmtp_param, extract_sdp_attr, filter_host_ips,
     find_fmtp_for_pt, inspect_sdp, is_fake_ip_v4, is_link_local_v4, is_routable_physical_v4,
     is_tailscale_ip, prepare_offer_for_video_red, restore_answer_video_red_ulpfec,
+    LinkLocalAliasTable,
 };
 use crate::stun::{
     bind_socket_to_ip_interface, build_binding_indication, is_binding_indication,
@@ -320,6 +321,7 @@ impl Drop for TailCoreSession {
 struct BoundSocket {
     socket: UdpSocket,
     local_addr: SocketAddr,
+    ice_addr: SocketAddr,
     srflx_addr: Option<SocketAddr>,
 }
 
@@ -349,6 +351,7 @@ struct IoRunner {
     shared: Arc<SharedState>,
 
     sockets: Vec<BoundSocket>,
+    ll_aliases: LinkLocalAliasTable,
     punch: Option<PunchState>,
     rtc: Option<Rtc>,
 
@@ -461,6 +464,7 @@ impl IoRunner {
             callbacks,
             shared,
             sockets: Vec::new(),
+            ll_aliases: LinkLocalAliasTable::default(),
             punch: None,
             rtc: None,
             bwe,
@@ -754,9 +758,11 @@ impl IoRunner {
                     }
                 }
                 if let Ok(local_addr) = sock.local_addr() {
+                    let ice_ip = self.ll_aliases.to_ice_ip(local_addr.ip());
                     self.sockets.push(BoundSocket {
                         socket: sock,
                         local_addr,
+                        ice_addr: SocketAddr::new(ice_ip, local_addr.port()),
                         srflx_addr: None,
                     });
                 }
@@ -773,6 +779,7 @@ impl IoRunner {
             self.sockets.push(BoundSocket {
                 socket: sock,
                 local_addr,
+                ice_addr: local_addr,
                 srflx_addr: None,
             });
         }
@@ -929,11 +936,11 @@ impl IoRunner {
 
         let mut rtc = self.build_rtc(offer_sdp, now);
         for bs in &self.sockets {
-            if let Ok(cand) = Candidate::host(bs.local_addr, "udp") {
+            if let Ok(cand) = Candidate::host(bs.ice_addr, "udp") {
                 rtc.add_local_candidate(cand);
             }
             if let Some(srflx) = bs.srflx_addr {
-                if let Ok(cand) = Candidate::server_reflexive(srflx, bs.local_addr, "udp") {
+                if let Ok(cand) = Candidate::server_reflexive(srflx, bs.ice_addr, "udp") {
                     rtc.add_local_candidate(cand);
                 }
             }
@@ -944,6 +951,7 @@ impl IoRunner {
         } else {
             offer_sdp.to_string()
         };
+        let str0m_offer_sdp = self.ll_aliases.rewrite_sdp_to_ice(&str0m_offer_sdp);
 
         let offer = SdpOffer::from_sdp_string(&str0m_offer_sdp)
             .map_err(|e| format!("invalid offer SDP: {e}"))?;
@@ -951,7 +959,7 @@ impl IoRunner {
             .sdp_api()
             .accept_offer(offer)
             .map_err(|e| format!("accept_offer failed: {e}"))?;
-        let raw_answer_str = answer.to_sdp_string();
+        let raw_answer_str = self.ll_aliases.rewrite_sdp_from_ice(&answer.to_sdp_string());
         let answer_str = if let (true, Some(red_pt), Some(ulp_pt)) = (
             enable_red_ulpfec,
             offer_info.video_red_pt,
@@ -1079,6 +1087,7 @@ impl IoRunner {
         } else {
             offer_sdp.to_string()
         };
+        let str0m_offer_sdp = self.ll_aliases.rewrite_sdp_to_ice(&str0m_offer_sdp);
 
         let offer = SdpOffer::from_sdp_string(&str0m_offer_sdp)
             .map_err(|e| format!("invalid renegotiation offer SDP: {e}"))?;
@@ -1086,7 +1095,7 @@ impl IoRunner {
             .sdp_api()
             .accept_offer(offer)
             .map_err(|e| format!("renegotiate accept_offer failed: {e}"))?;
-        let raw_answer_str = answer.to_sdp_string();
+        let raw_answer_str = self.ll_aliases.rewrite_sdp_from_ice(&answer.to_sdp_string());
         let answer_str = if let (true, Some(red_pt), Some(ulp_pt)) = (
             preserve_red_ulpfec,
             offer_info.video_red_pt,
@@ -1487,6 +1496,8 @@ impl IoRunner {
             // Minimal RFC 5389 pinhole probe from peer's puncher; ignore without feeding str0m.
             return;
         }
+        let ice_source = SocketAddr::new(self.ll_aliases.to_ice_ip(source.ip()), source.port());
+        let ice_dest = SocketAddr::new(self.ll_aliases.to_ice_ip(destination.ip()), destination.port());
         let Some(rtc) = self.rtc.as_mut() else {
             return;
         };
@@ -1498,8 +1509,8 @@ impl IoRunner {
         };
         let recv = Receive {
             proto: Protocol::Udp,
-            source,
-            destination,
+            source: ice_source,
+            destination: ice_dest,
             contents,
         };
         let input = Input::Receive(now, recv);
@@ -1625,12 +1636,15 @@ impl IoRunner {
     }
 
     fn send_udp(&self, source: SocketAddr, destination: SocketAddr, data: &[u8]) {
-        // Match socket by exact local_addr or its STUN-mapped server-reflexive addr.
-        if let Some(bs) = self
-            .sockets
-            .iter()
-            .find(|s| s.local_addr == source || s.srflx_addr == Some(source))
-        {
+        let real_source = SocketAddr::new(self.ll_aliases.from_ice_ip(source.ip()), source.port());
+        let destination = SocketAddr::new(
+            self.ll_aliases.from_ice_ip(destination.ip()),
+            destination.port(),
+        );
+        // Match socket by exact local_addr, aliased ice_addr, or STUN-mapped srflx_addr.
+        if let Some(bs) = self.sockets.iter().find(|s| {
+            s.local_addr == real_source || s.ice_addr == source || s.srflx_addr == Some(source)
+        }) {
             let _ = bs.socket.send_to(data, destination);
             return;
         }
