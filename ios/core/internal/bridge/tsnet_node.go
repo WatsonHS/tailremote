@@ -1008,7 +1008,11 @@ func (n *Node) triggerRebindAndReSTUN(reason, targetIf, prevIf string) {
 	}
 	nm := sys.NetMon.Get()
 	ms := sys.MagicSock.Get()
+	prevMonIf := ""
 	if nm != nil {
+		if st := nm.InterfaceState(); st != nil {
+			prevMonIf = st.DefaultRouteInterface
+		}
 		nm.InjectEvent()
 	}
 	if ms == nil {
@@ -1067,7 +1071,15 @@ func (n *Node) triggerRebindAndReSTUN(reason, targetIf, prevIf string) {
 			n.logf("[netns] rebind(%s) OSDefaultRoute err=%v (target=%s) bypass=%v", reason, osErr, targetIf, udpDirectBypassEnabled.Load())
 		}
 
-		ms.Rebind()
+		skipDuplicateRebind := monAlreadySwitched &&
+			reason != "manual-rebind" &&
+			reason != "udp-bypass-toggle" &&
+			(prevMonIf != targetIf || prevIf == "")
+		if skipDuplicateRebind {
+			n.logf("[netns] skipping duplicate ms.Rebind() (%s): netmon already bound %s (prevMon=%s)", reason, targetIf, prevMonIf)
+		} else {
+			ms.Rebind()
+		}
 		// Only force-break DERP conns if Tailscale's own netmon hadn't already handled the
 		// route transition (otherwise we'd cancel the brand-new DERP dial mid-handshake!).
 		if !monAlreadySwitched && prevIf != "" && prevIf != targetIf && !interfaceHasGlobalOrPrivateIP(prevIf) {

@@ -392,8 +392,11 @@ final class TailBridgeClient: ObservableObject {
                     self.detectedCellularIf = resolved
                     self.cellularInterfaceAvailable = true
                     if (self.preferences.linkPolicy == .forceCellular || self.smartFailoverActive) && self.preferences.directUDPBypassProxy {
+                        // pushPhysicalInterfaceToGo already triggers a single rebind+ReSTUN when
+                        // the resolved SIM interface differs from activePhysicalInterface. Do NOT
+                        // unconditionally call triggerRebindAndReSTUN() here, or a 20ms later
+                        // duplicate rebind tears down the freshly started DERP/Disco handshake.
                         self.pushPhysicalInterfaceToGo(resolved)
-                        self.triggerRebindAndReSTUN()
                     }
                 }
             }
@@ -436,7 +439,7 @@ final class TailBridgeClient: ObservableObject {
                 degradedWifiTicks = 0
                 return
             }
-            if Date().timeIntervalSince(lastFailoverRevertAt) < 60 {
+            if Date().timeIntervalSince(lastFailoverRevertAt) < 30 {
                 return
             }
             let isDegraded = (stats.isRelay && stats.rttMs >= 120)
@@ -461,14 +464,15 @@ final class TailBridgeClient: ObservableObject {
             return
         }
 
-        // Case 2: Currently on Smart-Failover 5G — confirm P2P upgrade, or revert to Wi-Fi after 12s if no gain.
+        // Case 2: Currently on Smart-Failover 5G — confirm P2P upgrade, or revert to Wi-Fi after 24s if no gain.
+        // (12s was too short when the peer's home DERP is overseas and CallMeMaybe + Disco need several RTTs.)
         if stats.direct && (stats.rttMs == 0 || stats.rttMs < 120) {
             if !failoverConfirmed {
                 failoverConfirmed = true
                 NSLog("[TailRemoteIOS] smart failover 5G confirmed Direct P2P (%.0fms)", stats.rttMs)
                 linkStatusToast = "已通过 5G 建立 P2P 直连（系统 Wi-Fi 保持连接）"
             }
-        } else if !failoverConfirmed && Date().timeIntervalSince(failoverStartedAt) >= 12 {
+        } else if !failoverConfirmed && Date().timeIntervalSince(failoverStartedAt) >= 24 {
             let meaningfulGain = preFailoverRTT > 0 && stats.rttMs > 0 && (preFailoverRTT - stats.rttMs) >= 50
             if meaningfulGain {
                 failoverConfirmed = true

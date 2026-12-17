@@ -598,7 +598,13 @@ func (s *RelaySession) OnPhysicalInterfaceSwitched(ifName string) {
 	// Nudge pathMonitorLoop after magicsock's immediate + settle Rebind/ReSTUN passes
 	// so Disco pings actively punch P2P on the new interface.
 	go func() {
-		for _, d := range []time.Duration{1200 * time.Millisecond, 2000 * time.Millisecond, 2500 * time.Millisecond} {
+		for _, d := range []time.Duration{
+			1200 * time.Millisecond,
+			2000 * time.Millisecond,
+			2500 * time.Millisecond,
+			3500 * time.Millisecond,
+			4500 * time.Millisecond,
+		} {
 			time.Sleep(d)
 			s.mu.Lock()
 			stillActive := s.sessionID != ""
