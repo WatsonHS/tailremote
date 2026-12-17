@@ -607,22 +607,48 @@ final class WebRTCSessionManager: NSObject, RTCPeerConnectionDelegate, RTCDataCh
             onMediaStalled?(true)
         }
 
+        var selectedPairId: String?
+        for stat in report.statistics.values where stat.type == "transport" {
+            if let pid = stat.values["selectedCandidatePairId"] as? String, !pid.isEmpty {
+                selectedPairId = pid
+                break
+            }
+        }
+
         var iceRttMs: Double = 0
-        for stat in report.statistics.values where stat.type == "candidate-pair" {
-            if (stat.values["state"] as? String) == "succeeded",
-               (stat.values["nominated"] as? Bool) == true {
+        if let pid = selectedPairId, let pair = report.statistics[pid] {
+            let rttSec = Self.doubleValue(pair.values["currentRoundTripTime"])
+            if rttSec > 0 {
+                iceRttMs = rttSec * 1000.0
+            }
+        }
+        if iceRttMs <= 0 {
+            var bestTraffic: UInt64 = 0
+            for stat in report.statistics.values where stat.type == "candidate-pair" {
+                guard (stat.values["state"] as? String) == "succeeded",
+                      (stat.values["nominated"] as? Bool) == true else { continue }
                 let rttSec = Self.doubleValue(stat.values["currentRoundTripTime"])
-                if rttSec > 0 {
+                guard rttSec > 0 else { continue }
+                let traffic = Self.uint64Value(stat.values["bytesReceived"])
+                    + Self.uint64Value(stat.values["bytesSent"])
+                if iceRttMs <= 0 || traffic > bestTraffic || (traffic == bestTraffic && rttSec * 1000.0 < iceRttMs) {
+                    bestTraffic = traffic
                     iceRttMs = rttSec * 1000.0
-                    break
                 }
             }
         }
 
         let netPath = relayStats?.networkPath ?? ""
-        let displayRttMs: Double = (netPath.hasPrefix("direct:") && iceRttMs > 0)
-            ? iceRttMs
-            : (relayStats?.rttMs ?? iceRttMs)
+        let displayRttMs: Double
+        if netPath.hasPrefix("direct:") {
+            if iceRttMs > 0 {
+                displayRttMs = max(1.0, iceRttMs)
+            } else {
+                displayRttMs = relayStats?.rttMs ?? 0
+            }
+        } else {
+            displayRttMs = relayStats?.rttMs ?? iceRttMs
+        }
 
         let stats = SessionStats(
             codec: codecLabel,

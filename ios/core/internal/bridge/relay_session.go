@@ -689,6 +689,11 @@ func (s *RelaySession) OnPhysicalInterfaceSwitched(ifName string) {
 	}
 
 	isCellular := strings.HasPrefix(ifName, "pdp_ip")
+	if activeLeg := s.activeDirectLeg(6 * time.Second); activeLeg != nil &&
+		(activeLeg.kind == directLegUSB || activeLeg.kind == directLegLAN) {
+		s.logf("[session] physical interface switched -> %s ignored (active direct:%s leg)", ifName, activeLeg.kind)
+		return
+	}
 	s.logf("[session] physical interface switched -> %s during active session (cellular=%v)", ifName, isCellular)
 
 	if isCellular {
@@ -856,6 +861,10 @@ func (s *RelaySession) restoreDirectStreamProfileWithOptions(rttMs float64, reas
 
 	targetCap := userCap // 0 means uncapped (null in JSON)
 	onCellular := s.node != nil && s.node.IsOnCellular()
+	if activeLeg := s.activeDirectLeg(6 * time.Second); activeLeg != nil &&
+		(activeLeg.kind == directLegUSB || activeLeg.kind == directLegLAN) {
+		onCellular = false
+	}
 	autoDirectCap := directTargetBitrateMbps(rttMs, onCellular)
 	if autoDirectCap > 0 && (targetCap == 0 || targetCap > autoDirectCap) {
 		targetCap = autoDirectCap
@@ -1026,7 +1035,7 @@ func (s *RelaySession) pathMonitorLoop(ctx context.Context, baseURL string) {
 		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		info, err := s.node.ProbePeerPath(probeCtx, baseURL)
 		cancel()
-		if activeLeg := s.activeDirectLeg(4 * time.Second); activeLeg != nil {
+		if activeLeg := s.activeDirectLeg(6 * time.Second); activeLeg != nil {
 			ep := ""
 			if r := activeLeg.RemoteAddr(); r != nil {
 				ep = r.String()
@@ -1250,7 +1259,7 @@ func (s *RelaySession) Stats() RelayStats {
 		}
 		out.PeakRTTMs = peak
 	}
-	if activeLeg := pickActiveDirectLeg(legs, 4*time.Second); activeLeg != nil {
+	if activeLeg := pickActiveDirectLeg(legs, 6*time.Second); activeLeg != nil {
 		out.Direct = true
 		out.NetworkPath = "direct:" + activeLeg.kind
 		if r := activeLeg.RemoteAddr(); r != nil {

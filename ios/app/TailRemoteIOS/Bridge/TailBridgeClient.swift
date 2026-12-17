@@ -425,7 +425,9 @@ final class TailBridgeClient: ObservableObject {
     private func evaluateSmartLinkFailover(stats: SessionStats) {
         guard sessionState.state == "connected",
               preferences.directUDPBypassProxy,
-              preferences.linkPolicy == .autoSmart else {
+              preferences.linkPolicy == .autoSmart,
+              stats.networkPath != "direct:usb",
+              stats.networkPath != "direct:lan" else {
             degradedWifiTicks = 0
             return
         }

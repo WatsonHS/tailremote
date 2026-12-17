@@ -153,11 +153,17 @@ func (l *DirectRelayLeg) RemoteAddr() *net.UDPAddr {
 }
 
 func (l *DirectRelayLeg) HasRecentMedia(within time.Duration) bool {
-	ts := l.lastMediaRxNano.Load()
-	if ts <= 0 {
+	mediaTS := l.lastMediaRxNano.Load()
+	if mediaTS <= 0 {
 		return false
 	}
-	return time.Since(time.Unix(0, ts)) <= within
+	if time.Since(time.Unix(0, mediaTS)) <= within {
+		return true
+	}
+	// On a completely static screen with no large video frames for several seconds, keep
+	// treating this leg as active while STUN consent / RTCP packets are still arriving.
+	rxTS := l.lastRxNano.Load()
+	return rxTS > 0 && time.Since(time.Unix(0, rxTS)) <= within
 }
 
 func (l *DirectRelayLeg) Counters() UDPRelayCounters {
