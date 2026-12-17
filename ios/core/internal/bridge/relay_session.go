@@ -166,37 +166,16 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 	startedAtRelayRes := false
 	throttledForRelay := false
 
-	// Probe live Tailscale path and prepare physical direct UDP legs (USB/LAN/WAN + STUN)
-	// in parallel so STUN discovery adds zero extra startup latency.
+	// Probe live Tailscale path BEFORE posting /api/offer so Auto resolution and bitrate
+	// always reflect real-time Direct P2P (LAN vs Wi-Fi WAN vs 5G Cellular) vs DERP Relay status.
 	onCellular := s.node != nil && s.node.IsOnCellular()
 	preferredIf := ""
 	if s.node != nil {
 		preferredIf = s.node.ActivePhysicalInterface()
 	}
-	var usbLeg, lanLeg, wanLeg *DirectRelayLeg
-	var prepWG sync.WaitGroup
-	prepWG.Add(1)
-	go func() {
-		defer prepWG.Done()
-		usbLeg, lanLeg, wanLeg = prepareDirectLegs(preferredIf, s.logf)
-	}()
-
 	liveProbeCtx, liveProbeCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	initialPath, probeErr := s.node.ProbePeerPath(liveProbeCtx, baseURL)
 	liveProbeCancel()
-	prepWG.Wait()
-
-	closeUnusedLegs := func() {
-		if usbLeg != nil {
-			usbLeg.Close()
-		}
-		if lanLeg != nil {
-			lanLeg.Close()
-		}
-		if wanLeg != nil {
-			wanLeg.Close()
-		}
-	}
 	if probeErr == nil && initialPath != nil {
 		isRelay := !initialPath.Direct && strings.HasPrefix(initialPath.NetworkPath, "relay:")
 		if reqCfg.AutoResolution {
@@ -260,7 +239,6 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 		hs, err := fetchHostStatusWithClient(stCtx, httpClient, baseURL)
 		cancel()
 		if err != nil {
-			closeUnusedLegs()
 			return nil, err
 		}
 		for _, d := range hs.Displays {
@@ -273,9 +251,15 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 			reqCfg.DisplayID = hs.Displays[0].ID
 		}
 		if reqCfg.DisplayID == "" {
-			closeUnusedLegs()
 			return nil, errors.New("remote host reported no available displays")
 		}
+	}
+
+	// Probe physical direct legs (USB/LAN/dual-WAN STUN) right before POST /api/offer so
+	// symmetric CGNAT port snapshots are fresh (not stalled behind ProbePeerPath).
+	prepared := prepareDirectLegs(preferredIf, s.logf)
+	closeUnusedLegs := func() {
+		prepared.closeAll()
 	}
 
 	// Pre-seed local loopback peer if libwebrtc already gathered 127.0.0.1:<port>.
@@ -286,7 +270,8 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 		return nil, err
 	}
 
-	offerCands := buildOfferCandidates(relay.TSNetIP(), relay.TSNetPort(), []*DirectRelayLeg{usbLeg, lanLeg, wanLeg})
+	allPrepared := append([]*DirectRelayLeg{prepared.usb, prepared.lan}, prepared.wan...)
+	offerCands := buildOfferCandidates(relay.TSNetIP(), relay.TSNetPort(), allPrepared)
 	rewrittenOffer, err := RewriteOfferSDPMulti(reqCfg.OfferSDP, offerCands)
 	if err != nil {
 		closeUnusedLegs()
@@ -308,8 +293,8 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 		"maxHeight":        reqCfg.MaxHeight,
 		"directCandidates": true,
 	}
-	if wanLeg != nil && wanLeg.natHint != nil {
-		offerBody["punchHint"] = wanLeg.natHint
+	if len(prepared.wan) > 0 && prepared.wan[0] != nil && prepared.wan[0].natHint != nil {
+		offerBody["punchHint"] = prepared.wan[0].natHint
 	}
 	if reqCfg.MaxBitrateMbps > 0 {
 		offerBody["maxBitrateMbps"] = reqCfg.MaxBitrateMbps
@@ -396,8 +381,9 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 	relay.SetRemoteAddr(remoteTarget)
 
 	remoteUSB, remoteLAN, remoteWAN := ClassifyDirectRemoteCandidates(answer.SDP)
+	s.logf("[direct] remote candidates: usb=%v lan=%v wan=%v ts=%v", remoteUSB, remoteLAN, remoteWAN, remoteTarget)
 	var activeLegs []*DirectRelayLeg
-	var activeWANLeg *DirectRelayLeg
+	var activeWANLegs []*DirectRelayLeg
 	var attachedDesc []string
 	attach := func(leg *DirectRelayLeg, remote *net.UDPAddr) {
 		if leg == nil {
@@ -409,20 +395,31 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 		}
 		lp, aerr := leg.StartForwarding(remote, localLoopbackPeer)
 		if aerr != nil {
-			s.logf("[direct] failed to start %s relay leg: %v", leg.kind, aerr)
+			s.logf("[direct] failed to start %s(%s) relay leg: %v", leg.kind, leg.ifName, aerr)
 			leg.Close()
 			return
 		}
 		activeLegs = append(activeLegs, leg)
 		if leg.kind == directLegWAN {
-			activeWANLeg = leg
+			activeWANLegs = append(activeWANLegs, leg)
 		}
-		attachedDesc = append(attachedDesc, fmt.Sprintf("%s(127.0.0.1:%d->%s)", leg.kind, lp, remote.String()))
+		attachedDesc = append(attachedDesc, fmt.Sprintf("%s[%s](127.0.0.1:%d->%s)", leg.kind, leg.ifName, lp, remote.String()))
 	}
-	attach(usbLeg, remoteUSB)
-	attach(lanLeg, remoteLAN)
-	attach(wanLeg, remoteWAN)
-	usbLeg, lanLeg, wanLeg = nil, nil, nil
+	if prepared.usb == nil && remoteUSB != nil {
+		// Fallback: host advertised 169.254.x.x (USB-C); try an unbound OS UDP socket so iOS
+		// routes link-local traffic straight out the USB NCM interface even if unnamed/late.
+		if fbUSB, ferr := newDirectRelayLeg(directLegUSB, "", "0.0.0.0:0", netip.Addr{}); ferr == nil {
+			prepared.usb = fbUSB
+		}
+	}
+	attach(prepared.usb, remoteUSB)
+	attach(prepared.lan, remoteLAN)
+	for _, wl := range prepared.wan {
+		attach(wl, remoteWAN)
+	}
+	prepared.usb = nil
+	prepared.lan = nil
+	prepared.wan = nil
 
 	answerCands := buildAnswerCandidates(relay.LocalPort(), activeLegs)
 	rewrittenAnswer, err := RewriteAnswerSDPMulti(answer.SDP, answerCands)
@@ -475,7 +472,7 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 	if len(attachedDesc) > 0 {
 		s.logf("[session] direct ICE legs attached: %s", strings.Join(attachedDesc, ", "))
 	}
-	if activeWANLeg != nil {
+	if len(activeWANLegs) > 0 {
 		hostHint := answer.NatInfo
 		if hostHint == nil && remoteWAN != nil {
 			hostHint = &PunchHint{
@@ -483,7 +480,9 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 				BasePort: remoteWAN.Port,
 			}
 		}
-		activeWANLeg.StartPunch(sessCtx, hostHint, s.logf)
+		for _, wl := range activeWANLegs {
+			wl.StartPunch(sessCtx, hostHint, s.logf)
+		}
 	}
 
 	go s.pathMonitorLoop(sessCtx, baseURL)
@@ -1291,6 +1290,7 @@ func buildOfferCandidates(tsIP netip.Addr, tsPort int, legs []*DirectRelayLeg) [
 	cands := []SDPCandidate{
 		{IP: tsIP.Unmap(), Port: tsPort, Priority: prioOfferTailscale, Type: "host"},
 	}
+	wanIdx := 0
 	for _, leg := range legs {
 		if leg == nil || leg.osPort <= 0 {
 			continue
@@ -1311,8 +1311,13 @@ func buildOfferCandidates(tsIP netip.Addr, tsPort int, legs []*DirectRelayLeg) [
 		case directLegWAN:
 			if leg.natHint != nil && leg.natHint.BasePort > 0 {
 				if pubIP, err := netip.ParseAddr(leg.natHint.PublicIP); err == nil {
+					prio := prioOfferWAN
+					if wanIdx > 0 {
+						prio = prioOfferWANAlt
+					}
+					wanIdx++
 					cands = append(cands, SDPCandidate{
-						IP: pubIP.Unmap(), Port: leg.natHint.BasePort, Priority: prioOfferWAN,
+						IP: pubIP.Unmap(), Port: leg.natHint.BasePort, Priority: prio,
 						Type: "srflx", RelIP: leg.localIP, RelPort: leg.osPort,
 					})
 				}
@@ -1328,6 +1333,7 @@ func buildAnswerCandidates(tsLocalPort int, legs []*DirectRelayLeg) []SDPCandida
 	if len(legs) == 0 {
 		return []SDPCandidate{{IP: lo, Port: tsLocalPort, Priority: 2122260223, Type: "host"}}
 	}
+	wanIdx := 0
 	for _, leg := range legs {
 		if leg == nil {
 			continue
@@ -1344,8 +1350,12 @@ func buildAnswerCandidates(tsLocalPort int, legs []*DirectRelayLeg) []SDPCandida
 			prio = prioAnswerLAN
 		case directLegWAN:
 			prio = prioAnswerWAN
+			if wanIdx > 0 {
+				prio = prioAnswerWANAlt
+			}
+			wanIdx++
 		default:
-			prio = prioAnswerWAN
+			prio = prioAnswerWANAlt
 		}
 		cands = append(cands, SDPCandidate{IP: lo, Port: lp, Priority: prio, Type: "host"})
 	}

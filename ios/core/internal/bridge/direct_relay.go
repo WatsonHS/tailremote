@@ -22,11 +22,13 @@ const (
 	prioAnswerUSB       uint32 = 2122260223
 	prioAnswerLAN       uint32 = 2122194687
 	prioAnswerWAN       uint32 = 2122129151
+	prioAnswerWANAlt    uint32 = 2122096383
 	prioAnswerTailscale uint32 = 2122063615
 
 	prioOfferUSB       uint32 = 2122260223
 	prioOfferLAN       uint32 = 2122194687
 	prioOfferWAN       uint32 = 1686052607 // srflx
+	prioOfferWANAlt    uint32 = 1686019839 // secondary srflx
 	prioOfferTailscale uint32 = 2122063615
 
 	// Minimum payload size to treat a received packet on a direct leg as real DTLS/SRTP
@@ -211,8 +213,8 @@ func (l *DirectRelayLeg) StartPunch(parentCtx context.Context, hint *PunchHint, 
 
 	startNano := time.Now().UnixNano()
 	if logf != nil {
-		logf("[direct] start %s punch -> %s:%d (sym=%v stride=%d probes=%d)",
-			l.kind, ip, hint.BasePort, hint.IsSymmetric, hint.Stride, len(ports))
+		logf("[direct] start %s[%s] punch -> %s:%d (sym=%v stride=%d probes=%d)",
+			l.kind, l.ifName, ip, hint.BasePort, hint.IsSymmetric, hint.Stride, len(ports))
 	}
 	l.wg.Add(1)
 	go func() {
@@ -351,9 +353,28 @@ func (l *DirectRelayLeg) osToLocalLoop() {
 type discoveredDirectIfaces struct {
 	usbIf      string
 	usbIP      netip.Addr
+	wifiIf     string
+	wifiIP     netip.Addr
+	cellIf     string
+	cellIP     netip.Addr
 	physIf     string
 	physIP     netip.Addr
 	isCellular bool
+	summary    string
+}
+
+func isIgnoredUSBInterface(name string) bool {
+	return name == "en0" ||
+		strings.HasPrefix(name, "lo") ||
+		strings.HasPrefix(name, "utun") ||
+		strings.HasPrefix(name, "awdl") ||
+		strings.HasPrefix(name, "llw") ||
+		strings.HasPrefix(name, "pdp_ip") ||
+		strings.HasPrefix(name, "ipsec") ||
+		strings.HasPrefix(name, "ap") ||
+		strings.HasPrefix(name, "gif") ||
+		strings.HasPrefix(name, "stf") ||
+		strings.HasPrefix(name, "XHC")
 }
 
 func discoverDirectInterfaces(preferredIf string) discoveredDirectIfaces {
@@ -390,29 +411,38 @@ func discoverDirectInterfaces(preferredIf string) discoveredDirectIfaces {
 		return netip.Addr{}, false
 	}
 
-	var fallbackWifiIf, fallbackCellIf string
-	var fallbackWifiIP, fallbackCellIP netip.Addr
-
+	var diagParts []string
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		name := iface.Name
-		if strings.HasPrefix(name, "en") && name != "en0" && !out.usbIP.IsValid() {
-			if addrs, err := iface.Addrs(); err == nil {
-				for _, a := range addrs {
-					if ipNet, ok := a.(*net.IPNet); ok {
-						if addr, ok := netip.AddrFromSlice(ipNet.IP); ok {
-							addr = addr.Unmap()
-							if addr.Is4() && isLinkLocalV4(addr) {
-								out.usbIf = name
-								out.usbIP = addr
-								break
-							}
-						}
-					}
+		var v4List []string
+		if addrs, err := iface.Addrs(); err == nil {
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				addr, ok := netip.AddrFromSlice(ipNet.IP)
+				if !ok {
+					continue
+				}
+				addr = addr.Unmap()
+				if !addr.Is4() {
+					continue
+				}
+				v4List = append(v4List, addr.String())
+				// Accept any non-virtual UP interface carrying 169.254.x.x (iOS USB-C NCM may
+				// appear as en1..en9, anpi*, or ncm* depending on OS version).
+				if !out.usbIP.IsValid() && isLinkLocalV4(addr) && !isIgnoredUSBInterface(name) {
+					out.usbIf = name
+					out.usbIP = addr
 				}
 			}
+		}
+		if len(v4List) > 0 {
+			diagParts = append(diagParts, fmt.Sprintf("%s=%s", name, strings.Join(v4List, ",")))
 		}
 		if preferredIf != "" && name == preferredIf {
 			out.physIf = name
@@ -421,15 +451,15 @@ func discoverDirectInterfaces(preferredIf string) discoveredDirectIfaces {
 				out.physIP = ip
 			}
 		}
-		if name == "en0" && fallbackWifiIf == "" {
+		if name == "en0" && out.wifiIf == "" {
 			if ip, ok := firstRoutableV4(iface); ok {
-				fallbackWifiIf = name
-				fallbackWifiIP = ip
+				out.wifiIf = name
+				out.wifiIP = ip
 			}
-		} else if strings.HasPrefix(name, "pdp_ip") && fallbackCellIf == "" {
-			fallbackCellIf = name
+		} else if strings.HasPrefix(name, "pdp_ip") && out.cellIf == "" {
 			if ip, ok := firstRoutableV4(iface); ok {
-				fallbackCellIP = ip
+				out.cellIf = name
+				out.cellIP = ip
 			}
 		}
 	}
@@ -438,51 +468,146 @@ func discoverDirectInterfaces(preferredIf string) discoveredDirectIfaces {
 		if preferredIf != "" {
 			out.physIf = preferredIf
 			out.isCellular = strings.HasPrefix(preferredIf, "pdp_ip")
-		} else if fallbackWifiIf != "" {
-			out.physIf = fallbackWifiIf
-			out.physIP = fallbackWifiIP
-		} else if fallbackCellIf != "" {
-			out.physIf = fallbackCellIf
-			out.physIP = fallbackCellIP
+		} else if out.wifiIf != "" {
+			out.physIf = out.wifiIf
+			out.physIP = out.wifiIP
+		} else if out.cellIf != "" {
+			out.physIf = out.cellIf
+			out.physIP = out.cellIP
 			out.isCellular = true
 		}
 	}
+	out.summary = strings.Join(diagParts, " ")
 	return out
 }
 
+type preparedDirectLegs struct {
+	usb *DirectRelayLeg
+	lan *DirectRelayLeg
+	wan []*DirectRelayLeg // ordered with Cone NAT first, then preferred interface
+}
+
+func (p *preparedDirectLegs) closeAll() {
+	if p == nil {
+		return
+	}
+	if p.usb != nil {
+		p.usb.Close()
+		p.usb = nil
+	}
+	if p.lan != nil {
+		p.lan.Close()
+		p.lan = nil
+	}
+	for _, w := range p.wan {
+		if w != nil {
+			w.Close()
+		}
+	}
+	p.wan = nil
+}
+
+func formatRawAddrPorts(raw []netip.AddrPort) string {
+	parts := make([]string, 0, len(raw))
+	for _, ap := range raw {
+		parts = append(parts, ap.String())
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
 // prepareDirectLegs opens best-effort USB, LAN, and WAN OS UDP sockets bound to physical
-// interfaces and runs a fast STUN probe on the WAN socket (<=280ms). Never fails the session.
-func prepareDirectLegs(preferredIf string, logf func(string, ...any)) (usbLeg, lanLeg, wanLeg *DirectRelayLeg) {
+// interfaces. When both Wi-Fi (en0) and Cellular (pdp_ip*) are present, both WAN legs are
+// STUN-probed in parallel (<=280ms total) so a Cone-NAT Wi-Fi interface can punch directly
+// even while Tailscale failover prefers a symmetric-NAT 5G interface.
+func prepareDirectLegs(preferredIf string, logf func(string, ...any)) *preparedDirectLegs {
+	res := &preparedDirectLegs{}
 	info := discoverDirectInterfaces(preferredIf)
+	if logf != nil {
+		logf("[direct] ifaces: pref=%s usb=%s(%v) wifi=%s(%v) cell=%s(%v) all={%s}",
+			preferredIf, info.usbIf, info.usbIP, info.wifiIf, info.wifiIP, info.cellIf, info.cellIP, info.summary)
+	}
 	if info.usbIf != "" && info.usbIP.IsValid() {
 		if leg, err := newDirectRelayLeg(directLegUSB, info.usbIf, net.JoinHostPort(info.usbIP.String(), "0"), info.usbIP); err == nil {
-			usbLeg = leg
+			res.usb = leg
 		} else if logf != nil {
 			logf("[direct] usb leg bind (%s %s) skipped: %v", info.usbIf, info.usbIP, err)
 		}
 	}
-	if !info.isCellular && info.physIf != "" && info.physIP.IsValid() && info.physIP.IsPrivate() {
-		if leg, err := newDirectRelayLeg(directLegLAN, info.physIf, net.JoinHostPort(info.physIP.String(), "0"), info.physIP); err == nil {
-			lanLeg = leg
+	if info.wifiIf != "" && info.wifiIP.IsValid() && info.wifiIP.IsPrivate() {
+		if leg, err := newDirectRelayLeg(directLegLAN, info.wifiIf, net.JoinHostPort(info.wifiIP.String(), "0"), info.wifiIP); err == nil {
+			res.lan = leg
 		} else if logf != nil {
-			logf("[direct] lan leg bind (%s %s) skipped: %v", info.physIf, info.physIP, err)
+			logf("[direct] lan leg bind (%s %s) skipped: %v", info.wifiIf, info.wifiIP, err)
 		}
 	}
-	if info.physIf != "" {
-		if leg, err := newDirectRelayLeg(directLegWAN, info.physIf, "0.0.0.0:0", info.physIP); err == nil {
-			leg.natHint = ProbeSTUNConn(leg.osConn, DefaultSTUNServers, 280*time.Millisecond)
-			if leg.natHint != nil {
-				wanLeg = leg
-				if logf != nil {
-					logf("[direct] STUN via %s -> %s:%d (sym=%v stride=%d)",
-						info.physIf, leg.natHint.PublicIP, leg.natHint.BasePort, leg.natHint.IsSymmetric, leg.natHint.Stride)
-				}
-			} else {
-				leg.Close()
+
+	type wanTarget struct {
+		ifName string
+		local  netip.Addr
+		isPref bool
+	}
+	var targets []wanTarget
+	addTarget := func(ifName string, ip netip.Addr) {
+		if ifName == "" {
+			return
+		}
+		for _, t := range targets {
+			if t.ifName == ifName {
+				return
 			}
-		} else if logf != nil {
-			logf("[direct] wan leg bind (%s) skipped: %v", info.physIf, err)
+		}
+		targets = append(targets, wanTarget{ifName: ifName, local: ip, isPref: ifName == info.physIf})
+	}
+	addTarget(info.physIf, info.physIP)
+	addTarget(info.wifiIf, info.wifiIP)
+	addTarget(info.cellIf, info.cellIP)
+	if len(targets) > 2 {
+		targets = targets[:2]
+	}
+
+	if len(targets) > 0 {
+		results := make([]*DirectRelayLeg, len(targets))
+		var wg sync.WaitGroup
+		for i, tgt := range targets {
+			wg.Add(1)
+			go func(idx int, t wanTarget) {
+				defer wg.Done()
+				leg, err := newDirectRelayLeg(directLegWAN, t.ifName, "0.0.0.0:0", t.local)
+				if err != nil {
+					if logf != nil {
+						logf("[direct] wan leg bind (%s) skipped: %v", t.ifName, err)
+					}
+					return
+				}
+				hint, raw := ProbeSTUNConnWithRaw(leg.osConn, DefaultSTUNServers, 280*time.Millisecond)
+				if hint != nil {
+					leg.natHint = hint
+					results[idx] = leg
+					if logf != nil {
+						logf("[direct] STUN via %s -> %s:%d (sym=%v stride=%d) raw=%s",
+							t.ifName, hint.PublicIP, hint.BasePort, hint.IsSymmetric, hint.Stride, formatRawAddrPorts(raw))
+					}
+				} else {
+					if logf != nil {
+						logf("[direct] STUN via %s -> timeout (0 replies)", t.ifName)
+					}
+					leg.Close()
+				}
+			}(i, tgt)
+		}
+		wg.Wait()
+
+		// Order Cone NAT (!IsSymmetric) first so the primary punchHint targets deterministic ports.
+		for _, leg := range results {
+			if leg != nil && leg.natHint != nil && !leg.natHint.IsSymmetric {
+				res.wan = append(res.wan, leg)
+			}
+		}
+		for _, leg := range results {
+			if leg != nil && leg.natHint != nil && leg.natHint.IsSymmetric {
+				res.wan = append(res.wan, leg)
+			}
 		}
 	}
-	return usbLeg, lanLeg, wanLeg
+	return res
 }

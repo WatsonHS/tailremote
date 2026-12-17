@@ -200,8 +200,15 @@ func AnalyzeSTUNMappings(addrs []netip.AddrPort) *PunchHint {
 // ProbeSTUNConn sends STUN Binding Requests concurrently from conn and clears its read
 // deadline before returning. Stops early once >=3 replies arrive (or >=2 after 120ms).
 func ProbeSTUNConn(conn *net.UDPConn, servers []netip.AddrPort, timeout time.Duration) *PunchHint {
+	hint, _ := ProbeSTUNConnWithRaw(conn, servers, timeout)
+	return hint
+}
+
+// ProbeSTUNConnWithRaw behaves like ProbeSTUNConn and also returns every raw mapped endpoint
+// received, allowing diagnostics to inspect exact carrier CGNAT port jumps.
+func ProbeSTUNConnWithRaw(conn *net.UDPConn, servers []netip.AddrPort, timeout time.Duration) (*PunchHint, []netip.AddrPort) {
 	if conn == nil || len(servers) == 0 || timeout <= 0 {
-		return nil
+		return nil, nil
 	}
 	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 
@@ -219,7 +226,7 @@ func ProbeSTUNConn(conn *net.UDPConn, servers []netip.AddrPort, timeout time.Dur
 		}
 	}
 	if len(pending) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	start := time.Now()
@@ -261,7 +268,7 @@ func ProbeSTUNConn(conn *net.UDPConn, servers []netip.AddrPort, timeout time.Dur
 			break
 		}
 	}
-	return AnalyzeSTUNMappings(mapped)
+	return AnalyzeSTUNMappings(mapped), mapped
 }
 
 // PlanPunchPorts returns a strictly bounded, IPS-safe target port sequence.
