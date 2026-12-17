@@ -864,13 +864,15 @@ final class TailBridgeClient: ObservableObject {
             hostURL.localizedCaseInsensitiveContains($0.dnsName)
         })
         let isLikelyRelay = matchedPeer.map { !$0.isDirect && $0.networkPath.hasPrefix("relay:") } ?? false
-        let dims = preferences.resolution.maxDimensions(isRelay: isLikelyRelay)
-
-        let desiredFPS = isLikelyRelay ? min(preferences.fps, 60) : preferences.fps
+        let autoResolution = preferences.resolution == .auto
+        // In .auto mode, pass the full user ceiling (4K / user FPS) so Go's RelaySession can
+        // start conservatively on DERP relay and still upgrade live to 4K/120fps once USB/LAN
+        // or Direct P2P wins ICE.
+        let dims = preferences.resolution.maxDimensions(isRelay: !autoResolution && isLikelyRelay)
+        let desiredFPS = (!autoResolution && isLikelyRelay) ? min(preferences.fps, 60) : preferences.fps
         let desiredAudio = preferences.audioEnabled
         let desiredCodec = preferences.codec.rawValue
         let desiredBitrate = preferences.dataSaver ? 3 : preferences.bitrateCap.rawValue
-        let autoResolution = preferences.resolution == .auto
 
         do {
             try await webrtcSession.connect(

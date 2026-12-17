@@ -7,7 +7,7 @@ import XCTest
 
 final class MediaTransportTests: XCTestCase {
     static var backend: (any MediaTransportBackend)?
-    private static var requestedBackendKind: MediaTransportBackendKind = .tailrtc
+    private static var requestedBackendKind: MediaTransportBackendKind = .tailcore
     private static var backendInitError: String?
     private static var scorecardLines: [String] = []
 

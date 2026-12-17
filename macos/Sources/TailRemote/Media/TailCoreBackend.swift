@@ -487,7 +487,7 @@ final class TailCoreSession: MediaTransportSession {
                     )
                 }
             }
-            if let hint = options.peerPunchHint {
+            for hint in options.peerPunchHints.prefix(2) {
                 _ = hint.publicIP.withCString { ipPtr in
                     tailcore_start_symmetric_punch(
                         handle,

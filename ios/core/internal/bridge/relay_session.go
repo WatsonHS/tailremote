@@ -293,8 +293,30 @@ func (s *RelaySession) NegotiateOffer(reqCfg NegotiateRequest) (*NegotiateRespon
 		"maxHeight":        reqCfg.MaxHeight,
 		"directCandidates": true,
 	}
-	if len(prepared.wan) > 0 && prepared.wan[0] != nil && prepared.wan[0].natHint != nil {
-		offerBody["punchHint"] = prepared.wan[0].natHint
+	var punchHints []*PunchHint
+	for _, wl := range prepared.wan {
+		if wl == nil || wl.natHint == nil {
+			continue
+		}
+		dup := false
+		for _, prev := range punchHints {
+			if prev.PublicIP == wl.natHint.PublicIP {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			punchHints = append(punchHints, wl.natHint)
+		}
+		if len(punchHints) >= 2 {
+			break
+		}
+	}
+	if len(punchHints) > 0 {
+		offerBody["punchHint"] = punchHints[0]
+		if len(punchHints) > 1 {
+			offerBody["punchHints"] = punchHints
+		}
 	}
 	if reqCfg.MaxBitrateMbps > 0 {
 		offerBody["maxBitrateMbps"] = reqCfg.MaxBitrateMbps

@@ -17,7 +17,7 @@ struct MediaTransportOfferOptions {
     let hostIPs: [String]
     let direct: Bool
     let allowDirectCandidates: Bool
-    let peerPunchHint: DirectNatInfo?
+    let peerPunchHints: [DirectNatInfo]
     let traceEventLogPath: String?
     let fixedBenchmarkBitrateBps: Int?
 
@@ -32,7 +32,7 @@ struct MediaTransportOfferOptions {
         hostIPs: [String],
         direct: Bool = false,
         allowDirectCandidates: Bool = false,
-        peerPunchHint: DirectNatInfo? = nil,
+        peerPunchHints: [DirectNatInfo] = [],
         traceEventLogPath: String? = nil,
         fixedBenchmarkBitrateBps: Int? = nil
     ) {
@@ -46,7 +46,7 @@ struct MediaTransportOfferOptions {
         self.hostIPs = hostIPs
         self.direct = direct
         self.allowDirectCandidates = allowDirectCandidates
-        self.peerPunchHint = peerPunchHint
+        self.peerPunchHints = peerPunchHints
         self.traceEventLogPath = traceEventLogPath
         self.fixedBenchmarkBitrateBps = fixedBenchmarkBitrateBps
     }
@@ -162,12 +162,12 @@ enum MediaTransportRegistry {
     ) -> MediaTransportBackendKind {
         guard let raw = environment["TAILREMOTE_MEDIA_BACKEND"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !raw.isEmpty else {
-            return .tailrtc
+            return .tailcore
         }
         if raw == "lite" {
             return .tailrtc
         }
-        return MediaTransportBackendKind(rawValue: raw) ?? .tailrtc
+        return MediaTransportBackendKind(rawValue: raw) ?? .tailcore
     }
 
     static func makeBackend(

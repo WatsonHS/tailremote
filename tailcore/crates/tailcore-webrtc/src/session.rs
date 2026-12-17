@@ -352,7 +352,7 @@ struct IoRunner {
 
     sockets: Vec<BoundSocket>,
     ll_aliases: LinkLocalAliasTable,
-    punch: Option<PunchState>,
+    punches: Vec<PunchState>,
     rtc: Option<Rtc>,
 
     bwe: BweController,
@@ -465,7 +465,7 @@ impl IoRunner {
             shared,
             sockets: Vec::new(),
             ll_aliases: LinkLocalAliasTable::default(),
-            punch: None,
+            punches: Vec::new(),
             rtc: None,
             bwe,
             pacer,
@@ -639,7 +639,7 @@ impl IoRunner {
         if let Some(t) = self.pacer.next_send_at(now) {
             soonest = soonest.min(t);
         }
-        if let Some(ref p) = self.punch {
+        for p in &self.punches {
             soonest = soonest.min(p.next_send_at);
         }
         if soonest <= now {
@@ -1515,10 +1515,12 @@ impl IoRunner {
         };
         let input = Input::Receive(now, recv);
         if rtc.accepts(&input) {
-            if let Some(ref p) = self.punch {
-                if source.ip() == IpAddr::V4(p.target_ip) {
-                    // Direct peer datagram punched through; stop sending further probes.
-                    self.punch = None;
+            if !self.punches.is_empty() {
+                if matches!(destination.ip(), IpAddr::V4(v4) if is_link_local_v4(v4)) {
+                    // USB-C link-local peer is already active; drop all pending WAN punches.
+                    self.punches.clear();
+                } else {
+                    self.punches.retain(|p| source.ip() != IpAddr::V4(p.target_ip));
                 }
             }
             self.last_inbound_udp_at = Some(now);
@@ -1600,7 +1602,19 @@ impl IoRunner {
         if ports.is_empty() {
             return;
         }
-        self.punch = Some(PunchState {
+        if let Some(existing) = self.punches.iter_mut().find(|p| p.target_ip == ip) {
+            existing.ports = ports;
+            existing.cursor = 0;
+            existing.next_send_at = Instant::now();
+            existing.interval = interval;
+            existing.source_idx = source_idx;
+            return;
+        }
+        // Cap concurrent punch targets to 2 (e.g. Wi-Fi cone + 5G symmetric) for IPS safety.
+        if self.punches.len() >= 2 {
+            return;
+        }
+        self.punches.push(PunchState {
             target_ip: ip,
             ports,
             cursor: 0,
@@ -1612,27 +1626,27 @@ impl IoRunner {
     }
 
     fn tick_punch(&mut self, now: Instant) {
-        let Some(ref mut punch) = self.punch else {
-            return;
-        };
-        if now < punch.next_send_at {
+        if self.punches.is_empty() {
             return;
         }
-        if punch.cursor >= punch.ports.len() || punch.source_idx >= self.sockets.len() {
-            self.punch = None;
-            return;
-        }
-        let port = punch.ports[punch.cursor];
-        let tid = make_transaction_id(punch.seq.wrapping_add((port as u64) << 24));
-        let pkt = build_binding_indication(tid);
-        let dst = SocketAddr::V4(SocketAddrV4::new(punch.target_ip, port));
-        let _ = self.sockets[punch.source_idx].socket.send_to(&pkt, dst);
-        punch.cursor += 1;
-        punch.seq = punch.seq.wrapping_add(1);
-        punch.next_send_at = now + punch.interval;
-        if punch.cursor >= punch.ports.len() {
-            self.punch = None;
-        }
+        let sock_len = self.sockets.len();
+        self.punches.retain_mut(|punch| {
+            if punch.cursor >= punch.ports.len() || punch.source_idx >= sock_len {
+                return false;
+            }
+            if now < punch.next_send_at {
+                return true;
+            }
+            let port = punch.ports[punch.cursor];
+            let tid = make_transaction_id(punch.seq.wrapping_add((port as u64) << 24));
+            let pkt = build_binding_indication(tid);
+            let dst = SocketAddr::V4(SocketAddrV4::new(punch.target_ip, port));
+            let _ = self.sockets[punch.source_idx].socket.send_to(&pkt, dst);
+            punch.cursor += 1;
+            punch.seq = punch.seq.wrapping_add(1);
+            punch.next_send_at = now + punch.interval;
+            punch.cursor < punch.ports.len()
+        });
     }
 
     fn send_udp(&self, source: SocketAddr, destination: SocketAddr, data: &[u8]) {

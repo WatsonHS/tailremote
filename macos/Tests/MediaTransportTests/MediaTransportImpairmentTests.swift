@@ -274,11 +274,11 @@ extension MediaTransportTests {
     @MainActor
     func test07_LifecycleSequentialConcurrentAndEnvSwitch() async throws {
         // Verify runtime env switch hook defaults to tailrtc and recognizes tailcore & lite aliases.
-        XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: [:]), .tailrtc)
+        XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: [:]), .tailcore)
         XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "tailrtc"]), .tailrtc)
         XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "tailcore"]), .tailcore)
         XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "lite"]), .tailrtc)
-        XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "invalid"]), .tailrtc)
+        XCTAssertEqual(MediaTransportRegistry.configuredKind(environment: ["TAILREMOTE_MEDIA_BACKEND": "invalid"]), .tailcore)
 
         // Verify requesting an unregistered backend throws rather than silently falling back,
         // without assuming `.tailrtc` must remain unregistered once M1 registers it.

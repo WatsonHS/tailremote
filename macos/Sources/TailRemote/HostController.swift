@@ -272,8 +272,19 @@ final class HostController {
                     let trace = try JSONObject.optBool(o, "trace") == true
                     let switchDirection = (try JSONObject.optBool(o, "switchDirection") == true) && !req.direct
                     let directCandidates = (try JSONObject.optBool(o, "directCandidates") == true)
-                    let peerPunchHint: DirectNatInfo? = (o["punchHint"] as? [String: Any]).flatMap {
-                        DirectNatInfo(dictionary: $0)
+                    var peerPunchHints: [DirectNatInfo] = []
+                    if let arr = o["punchHints"] as? [[String: Any]] {
+                        for item in arr {
+                            if let h = DirectNatInfo(dictionary: item),
+                               !peerPunchHints.contains(where: { $0.publicIP == h.publicIP }) {
+                                peerPunchHints.append(h)
+                            }
+                            if peerPunchHints.count >= 2 { break }
+                        }
+                    }
+                    if peerPunchHints.isEmpty,
+                       let single = (o["punchHint"] as? [String: Any]).flatMap({ DirectNatInfo(dictionary: $0) }) {
+                        peerPunchHints.append(single)
                     }
                     let hostIPs: [String]
                     let viewer: TSAccess.Node?
@@ -309,7 +320,7 @@ final class HostController {
                         maxCaptureSize: maxCaptureSize, audio: audio,
                         hostIPs: hostIPs, viewer: viewer, direct: req.direct,
                         allowDirectCandidates: directCandidates,
-                        peerPunchHint: directCandidates ? peerPunchHint : nil,
+                        peerPunchHints: directCandidates ? peerPunchHints : [],
                         switchDirection: switchDirection, trace: trace
                     )
                     var offerResp: [String: Any] = ["sessionID": result.sessionID, "sdp": result.sdp]
